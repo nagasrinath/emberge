@@ -1,0 +1,443 @@
+//! The preview before applying: what emerge would do with the staged changes.
+//!
+//! emerge --pretend runs as the user against a private copy of the
+//! configuration: /etc/portage is linked entry by entry, and gentoo-tui's two
+//! files are replaced by the staged versions. Nothing on the system changes.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result};
+
+use crate::stage::{self, Plan};
+
+const OWN_FILE: &str = "zz-gentoo-tui";
+
+/// One line of emerge's plan: "[binary  N    ] cat/pkg-1.0::gentoo  USE=..."
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    /// "ebuild" (compiled), "binary" (prebuilt), "blocks", "uninstall", ...
+    pub kind: String,
+    /// emerge's letters: N new, S new slot, U upgrade, D downgrade, R reinstall
+    pub letters: String,
+    pub package: String,
+    /// The version it replaces, for upgrades and downgrades
+    pub replaces: Option<String>,
+    /// USE="..." and the like, as emerge shows them (* = changed)
+    pub details: String,
+    pub size: String,
+}
+
+impl Entry {
+    pub fn action(&self) -> &'static str {
+        let l = &self.letters;
+        if self.kind == "blocks" {
+            "blocker"
+        } else if self.kind == "uninstall" {
+            "remove"
+        } else if l.contains('N') && l.contains('S') {
+            "new slot"
+        } else if l.contains('N') {
+            "new"
+        } else if l.contains('U') {
+            "upgrade"
+        } else if l.contains('D') {
+            "downgrade"
+        } else if l.contains('R') || l.contains('r') {
+            "reinstall"
+        } else {
+            ""
+        }
+    }
+
+    /// The package without what rarely matters: the gentoo repository, slot
+    /// 0 and subslots, binary build numbers
+    pub fn short_name(&self) -> String {
+        let (base, repo) = self.package.split_once("::").unwrap_or((&self.package, ""));
+        let (cpv, slot) = base.split_once(':').unwrap_or((base, ""));
+        let slot = slot.split('/').next().unwrap_or("");
+        let mut name = cpv.to_owned();
+        // A binary's build number: a last "-N" that is not a revision ("-rN")
+        if self.prebuilt() {
+            if let Some((rest, build)) = name.rsplit_once('-') {
+                if !build.is_empty() && build.chars().all(|c| c.is_ascii_digit()) {
+                    name = rest.to_owned();
+                }
+            }
+        }
+        if !slot.is_empty() && slot != "0" {
+            name += &format!(":{slot}");
+        }
+        if !repo.is_empty() && repo != "gentoo" {
+            name += &format!("::{repo}");
+        }
+        name
+    }
+
+    /// Whether emerge marked a flag as changed (* or %)
+    pub fn use_changed(&self) -> bool {
+        self.details.contains('*') || self.details.contains('%')
+    }
+
+    pub fn compiles(&self) -> bool {
+        self.kind == "ebuild"
+    }
+
+    pub fn prebuilt(&self) -> bool {
+        self.kind == "binary"
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Preview {
+    pub entries: Vec<Entry>,
+    /// "Total: 20 packages (18 new, ...), Size of downloads: 15,212 KiB"
+    pub summary: String,
+    /// emerge's warnings and errors ("!!! ..." and what follows them)
+    pub notes: Vec<String>,
+    /// emerge accepted the request
+    pub ok: bool,
+    /// Packages to remove that nothing needs (as cat/pkg)
+    pub removable: Vec<String>,
+    /// Packages to remove that stay: (package, what needs it)
+    pub kept: Vec<(String, Vec<String>)>,
+    /// What a full depclean would remove (cat/pkg-version)
+    pub cleanup: Vec<String>,
+    /// The usual compile time of each entry that compiles, from the log
+    pub times: Vec<Option<std::time::Duration>>,
+    /// Why there are no estimates, if there are none
+    pub history_note: Option<String>,
+}
+
+impl Preview {
+    /// (sum of the known compile times, how many compiles have no history)
+    pub fn compile_time(&self) -> (std::time::Duration, usize) {
+        let mut total = std::time::Duration::ZERO;
+        let mut unknown = 0;
+        for (e, t) in self.entries.iter().zip(&self.times) {
+            if e.compiles() {
+                match t {
+                    Some(t) => total += *t,
+                    None => unknown += 1,
+                }
+            }
+        }
+        (total, unknown)
+    }
+}
+
+/// The packages a full `emerge --pretend --depclean` selects
+pub fn parse_cleanup(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("All selected packages:"))
+        .flat_map(|list| list.split_whitespace())
+        .map(|cpv| cpv.trim_start_matches('=').to_owned())
+        .collect()
+}
+
+/// Parses `emerge --pretend --depclean --verbose ATOMS`: which of `asked`
+/// would go, and what keeps the others
+pub fn parse_depclean(output: &str, asked: &[String]) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let mut removable = Vec::new();
+    let mut kept: Vec<(String, Vec<String>)> = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(list) = trimmed.strip_prefix("All selected packages:") {
+            for cpv in list.split_whitespace() {
+                let cpv = cpv.trim_start_matches('=');
+                if let Some(cp) = asked.iter().find(|cp| cpv.starts_with(&format!("{cp}-"))) {
+                    removable.push(cp.clone());
+                }
+            }
+        } else if let Some(pkg) = trimmed.strip_suffix("pulled in by:") {
+            kept.push((pkg.trim().to_owned(), Vec::new()));
+        } else if line.starts_with("    ") && trimmed.contains(" requires ") {
+            if let Some((_, by)) = kept.last_mut() {
+                by.push(trimmed.split(" requires ").next().unwrap_or(trimmed).to_owned());
+            }
+        }
+    }
+    (removable, kept)
+}
+
+/// Parses `emerge --pretend --verbose --color=n` output
+pub fn parse(output: &str) -> (Vec<Entry>, String, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut summary = String::new();
+    let mut notes = Vec::new();
+    let mut in_note = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(entry) = parse_entry(line) {
+            entries.push(entry);
+            in_note = false;
+        } else if trimmed.starts_with("Total:") {
+            summary = trimmed.to_owned();
+            in_note = false;
+        } else if trimmed.starts_with("!!!") {
+            notes.push(trimmed.to_owned());
+            in_note = true;
+        } else if trimmed.is_empty() {
+            // A note's details follow it after a blank line, indented
+        } else if in_note && line.starts_with(char::is_whitespace) {
+            notes.push(format!("  {trimmed}"));
+        } else {
+            in_note = false;
+        }
+    }
+    (entries, summary, notes)
+}
+
+fn parse_entry(line: &str) -> Option<Entry> {
+    let rest = line.strip_prefix('[')?;
+    let (inside, after) = rest.split_once(']')?;
+    let mut words = inside.split_whitespace();
+    let kind = words.next()?.to_owned();
+    if !matches!(kind.as_str(), "ebuild" | "binary" | "blocks" | "uninstall" | "nomerge") {
+        return None;
+    }
+    let letters: String = words.collect();
+    let after = after.trim();
+    let (package, mut tail) = after.split_once(char::is_whitespace).unwrap_or((after, ""));
+    tail = tail.trim();
+    let mut replaces = None;
+    if let Some(r) = tail.strip_prefix('[') {
+        if let Some((old, more)) = r.split_once(']') {
+            replaces = Some(old.to_owned());
+            tail = more.trim();
+        }
+    }
+    let mut size = String::new();
+    if let Some(details) = tail.strip_suffix("KiB") {
+        if let Some((d, n)) = details.trim_end().rsplit_once(' ') {
+            size = format!("{n} KiB");
+            tail = d.trim_end();
+        } else {
+            size = format!("{} KiB", details.trim());
+            tail = "";
+        }
+    }
+    Some(Entry {
+        kind,
+        letters,
+        package: package.to_owned(),
+        replaces,
+        details: tail.to_owned(),
+        size,
+    })
+}
+
+/// Links every entry of `from` into `to`, except gentoo-tui's own file
+fn link_entries(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    if from.is_file() {
+        symlink(from, to.join("00-main"))?;
+        return Ok(());
+    }
+    if let Ok(entries) = fs::read_dir(from) {
+        for entry in entries.flatten() {
+            if entry.file_name() != OWN_FILE {
+                symlink(entry.path(), to.join(entry.file_name()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A copy of /etc/portage, made of links, with the staged files in it.
+/// Returns the directory to use as PORTAGE_CONFIGROOT.
+fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
+    let root = stage::work_dir()?.join("root");
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
+    let portage = root.join("etc/portage");
+    fs::create_dir_all(&portage)?;
+    let real = Path::new("/etc/portage");
+    for entry in fs::read_dir(real).context("could not read /etc/portage")?.flatten() {
+        let name = entry.file_name();
+        let path = entry.path();
+        match name.to_str() {
+            Some("package.use") | Some("package.accept_keywords") => link_entries(&path, &portage.join(&name))?,
+            // A relative link would point nowhere from the copy
+            Some("make.profile") => symlink(fs::canonicalize(&path)?, portage.join(&name))?,
+            _ => symlink(&path, portage.join(&name))?,
+        }
+    }
+    for (dir, text) in [("package.use", &plan.use_new), ("package.accept_keywords", &plan.kw_new)] {
+        fs::create_dir_all(portage.join(dir))?;
+        fs::write(portage.join(dir).join(OWN_FILE), text)?;
+    }
+    Ok(root)
+}
+
+fn emerge_output(args: &[String], root: &Path) -> std::io::Result<(bool, String)> {
+    let output = Command::new("emerge")
+        .args(["--color=n", "--nospinner"])
+        .args(args)
+        .env("PORTAGE_CONFIGROOT", root)
+        .env("NOCOLOR", "true")
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    Ok((output.status.success(), text))
+}
+
+/// Asks emerge what it would do. Slow (seconds): run it on a thread.
+pub fn run(plan: &Plan) -> Preview {
+    let install = stage::install_args(plan);
+    let mut preview = Preview {
+        ok: true,
+        ..Default::default()
+    };
+    if install.is_none() && plan.remove.is_empty() && !plan.depclean {
+        // Only file changes for packages that are not installed
+        return preview;
+    }
+    let fail = |message: String| Preview {
+        notes: vec![message],
+        ..Default::default()
+    };
+    let root = match config_root(plan) {
+        Ok(root) => root,
+        Err(e) => return fail(format!("Could not prepare the preview: {e:#}")),
+    };
+
+    if let Some(args) = install {
+        let mut full = vec!["--pretend".to_owned(), "--verbose".to_owned()];
+        full.extend(args);
+        let (ok, text) = match emerge_output(&full, &root) {
+            Ok(r) => r,
+            Err(e) => return fail(format!("Could not run emerge: {e}")),
+        };
+        let (entries, summary, mut notes) = parse(&text);
+        if !ok && notes.is_empty() {
+            // Show the end of what emerge said, whatever its form
+            let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            notes = lines[lines.len().saturating_sub(25)..].iter().map(|l| l.to_string()).collect();
+        }
+        if entries.iter().any(Entry::compiles) {
+            match crate::history::History::load() {
+                Ok(history) => {
+                    preview.times = entries
+                        .iter()
+                        .map(|e| {
+                            e.compiles()
+                                .then(|| crate::history::cp_of(&e.package))
+                                .flatten()
+                                .and_then(|cp| history.estimate(cp))
+                        })
+                        .collect();
+                }
+                Err(note) => preview.history_note = Some(note),
+            }
+        }
+        preview.entries = entries;
+        preview.summary = summary;
+        preview.notes = notes;
+        preview.ok = ok;
+    }
+
+    if !plan.remove.is_empty() {
+        let mut full = vec!["--pretend".to_owned(), "--depclean".to_owned(), "--verbose".to_owned()];
+        full.extend(plan.remove.iter().cloned());
+        match emerge_output(&full, &root) {
+            Ok((_, text)) => {
+                let (removable, kept) = parse_depclean(&text, &plan.remove);
+                preview.removable = removable;
+                preview.kept = kept;
+            }
+            Err(e) => {
+                preview.ok = false;
+                preview.notes.push(format!("Could not run emerge --depclean: {e}"));
+            }
+        }
+    }
+    if plan.depclean {
+        let full = vec!["--pretend".to_owned(), "--depclean".to_owned()];
+        match emerge_output(&full, &root) {
+            Ok((_, text)) => preview.cleanup = parse_cleanup(&text),
+            Err(e) => {
+                preview.ok = false;
+                preview.notes.push(format!("Could not run emerge --depclean: {e}"));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+    preview
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "\
+These are the packages that would be merged, in order:
+
+Calculating dependencies... done!
+[binary  N g   ] dev-libs/tree-sitter-0.26.12-1:0/0.26.12::gentoo  140 KiB
+[binary  NSg   ] dev-lang/lua-5.1.5-r200-5:5.1::gentoo [5.4.8:5.4::gentoo] USE=\"deprecated readline\" 190 KiB
+[ebuild  N     ] app-editors/neovim-0.12.6::gentoo  USE=\"nvimpager -test\" 13,402 KiB
+[ebuild   R    ] net-p2p/transmission-4.1.4::gentoo  USE=\"cli* -gtk*\" 0 KiB
+
+Total: 4 packages (3 new, 1 reinstall, 2 binaries), Size of downloads: 13,732 KiB
+
+!!! The following binary packages have been ignored due to non matching USE:
+
+    =net-p2p/transmission-4.1.4 -gtk -qt6 -systemd
+
+NOTE: The --binpkg-respect-use=n option will prevent emerge
+";
+
+    #[test]
+    fn parses_full_cleanup() {
+        let out = "All selected packages: =dev-lang/lua-5.4.8 =dev-libs/foo-1-r1\n\nNumber to remove:     2\n";
+        assert_eq!(parse_cleanup(out), vec!["dev-lang/lua-5.4.8", "dev-libs/foo-1-r1"]);
+        assert!(parse_cleanup(">>> No packages selected for removal by depclean").is_empty());
+    }
+
+    #[test]
+    fn parses_depclean() {
+        let out = "\
+Calculating dependencies ... done!
+  dev-libs/libuv-1.52.1 pulled in by:
+    dev-build/cmake-4.3.6 requires >=dev-libs/libuv-1.51.0-r1:0/1=
+    dev-util/other-1 requires dev-libs/libuv
+
+All selected packages: =sys-process/htop-3.5.3
+
+>>> 'Selected' packages are slated for removal.
+";
+        let asked = vec!["sys-process/htop".to_owned(), "dev-libs/libuv".to_owned()];
+        let (removable, kept) = parse_depclean(out, &asked);
+        assert_eq!(removable, vec!["sys-process/htop"]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "dev-libs/libuv-1.52.1");
+        assert_eq!(kept[0].1, vec!["dev-build/cmake-4.3.6", "dev-util/other-1"]);
+    }
+
+    #[test]
+    fn parses_pretend_output() {
+        let (entries, summary, notes) = parse(SAMPLE);
+        assert_eq!(entries.len(), 4);
+        assert!(entries[0].prebuilt());
+        assert_eq!(entries[0].action(), "new");
+        assert_eq!(entries[0].size, "140 KiB");
+        assert_eq!(entries[1].action(), "new slot");
+        assert_eq!(entries[1].replaces.as_deref(), Some("5.4.8:5.4::gentoo"));
+        assert_eq!(entries[1].details, "USE=\"deprecated readline\"");
+        assert!(entries[2].compiles());
+        assert_eq!(entries[2].size, "13,402 KiB");
+        assert_eq!(entries[3].action(), "reinstall");
+        assert_eq!(entries[3].package, "net-p2p/transmission-4.1.4::gentoo");
+        assert_eq!(entries[0].short_name(), "dev-libs/tree-sitter-0.26.12");
+        assert_eq!(entries[1].short_name(), "dev-lang/lua-5.1.5-r200:5.1");
+        assert_eq!(entries[3].short_name(), "net-p2p/transmission-4.1.4");
+        assert!(entries[3].use_changed() && !entries[2].use_changed());
+        assert!(summary.starts_with("Total: 4 packages"));
+        assert_eq!(notes.len(), 2);
+        assert!(notes[1].contains("=net-p2p/transmission-4.1.4"));
+    }
+}

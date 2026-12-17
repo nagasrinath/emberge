@@ -1,0 +1,1111 @@
+//! Drawing. Colours follow emerge: enabled flags red, disabled blue.
+
+use std::collections::BTreeSet;
+
+use ratatui::prelude::*;
+use ratatui::widgets::{Block, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
+
+use crate::history::{self, History};
+use crate::app::{bin_status, App, BinStatus, Focus, Mark, Mode, PendingItem, PreviewView};
+use crate::portage::PkgInfo;
+use crate::runner::Runner;
+use crate::stage::{KW_FILE, USE_FILE};
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let [search, body, status] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(8),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    // Side by side when there is room, else the list above the details
+    let [left, right] = if body.width >= 100 {
+        Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body)
+    } else {
+        Layout::vertical([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body)
+    };
+
+    draw_search(f, app, search);
+    draw_list(f, app, left);
+    draw_details(f, app, right);
+    draw_status(f, app, status);
+
+    match &mut app.mode {
+        Mode::Preview(view) => draw_preview(f, view),
+        Mode::Running(runner) => draw_running(f, runner, app.build_times.as_ref()),
+        Mode::Pending => draw_pending(f, app),
+        Mode::News => draw_news(f, app),
+        Mode::Security => draw_security(f, app),
+        Mode::Help => draw_help(f),
+        Mode::Normal => {}
+    }
+}
+
+fn block(title: String, focused: bool) -> Block<'static> {
+    let colour = if focused { Color::Cyan } else { Color::DarkGray };
+    Block::bordered().title(title).border_style(Style::new().fg(colour))
+}
+
+fn dim() -> Style {
+    Style::new().fg(Color::DarkGray)
+}
+
+fn yellow() -> Style {
+    Style::new().fg(Color::Yellow)
+}
+
+fn green() -> Style {
+    Style::new().fg(Color::Green)
+}
+
+fn draw_search(f: &mut Frame, app: &App, area: Rect) {
+    let focused = app.focus == Focus::Search;
+    let line = if app.query.is_empty() && !focused {
+        Line::styled("Press / to search", dim())
+    } else if app.query.is_empty() {
+        Line::from(vec![
+            Span::styled("█", Style::new().fg(Color::Cyan)),
+            Span::styled(" type a package name · ↑↓ move · Enter opens its flags · Esc for commands", dim()),
+        ])
+    } else {
+        let cursor = if focused { "█" } else { "" };
+        Line::from(vec![
+            Span::raw(app.query.clone()),
+            Span::styled(cursor, Style::new().fg(Color::Cyan)),
+        ])
+    };
+    f.render_widget(Paragraph::new(line).block(block(" Search ".into(), focused)), area);
+}
+
+fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
+    app.areas.list = area;
+    let height = area.height.saturating_sub(2) as usize;
+    app.page = height.max(1);
+    if app.selected < app.offset {
+        app.offset = app.selected;
+    }
+    if height > 0 && app.selected >= app.offset + height {
+        app.offset = app.selected + 1 - height;
+    }
+
+    // Only the visible rows are built: the list has over 20,000 packages
+    let query = app.query.to_lowercase();
+    let items: Vec<ListItem> = app
+        .filtered
+        .iter()
+        .skip(app.offset)
+        .take(height)
+        .map(|&i| {
+            let p = &app.packages[i];
+            let (cat, name) = p.cp.split_once('/').unwrap_or(("", &p.cp));
+            let mark = if app.queue.contains(&p.cp) {
+                Span::styled("+ ", yellow().bold())
+            } else if app.remove.contains(&p.cp) {
+                Span::styled("− ", Style::new().fg(Color::Red).bold())
+            } else if p.installed {
+                Span::styled("● ", green())
+            } else {
+                Span::raw("  ")
+            };
+            let mut spans = vec![mark, Span::styled(format!("{cat}/"), dim())];
+            spans.extend(highlight(name, &query));
+            if !p.desc.is_empty() {
+                spans.push(Span::styled(format!("  {}", p.desc), dim()));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let title = if app.loading {
+        " Packages (loading…) ".to_owned()
+    } else {
+        let only = if app.installed_only { ", installed only" } else { "" };
+        let refresh = if app.refreshing { " ⟳" } else { "" };
+        format!(" Packages ({}{only}){refresh} ", app.filtered.len())
+    };
+    let list = List::new(items)
+        .block(block(title, app.focus == Focus::List))
+        .highlight_style(Style::new().reversed());
+    let mut state = ListState::default();
+    if !app.filtered.is_empty() {
+        state.select(Some(app.selected - app.offset));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+/// The name with the part matching the search in bold
+fn highlight(name: &str, query: &str) -> Vec<Span<'static>> {
+    if !query.is_empty() {
+        if let Some(at) = name.to_lowercase().find(query) {
+            if name.is_char_boundary(at) && name.is_char_boundary(at + query.len()) {
+                return vec![
+                    Span::raw(name[..at].to_owned()),
+                    Span::styled(name[at..at + query.len()].to_owned(), Style::new().bold().underlined()),
+                    Span::raw(name[at + query.len()..].to_owned()),
+                ];
+            }
+        }
+    }
+    vec![Span::raw(name.to_owned())]
+}
+
+fn message(f: &mut Frame, area: Rect, text: String, style: Style) {
+    let p = Paragraph::new(Line::styled(text, style))
+        .wrap(Wrap { trim: false })
+        .block(block(" Package ".into(), false));
+    f.render_widget(p, area);
+}
+
+fn binary_line(info: &PkgInfo, status: &BinStatus) -> Option<Line<'static>> {
+    let label = Span::styled("Binary     ", dim());
+    let line = match status {
+        BinStatus::Unused => return None,
+        BinStatus::Prebuilt => Line::from(vec![label, Span::styled("prebuilt on the binhost", green())]),
+        BinStatus::NoBuild => {
+            let mut spans = vec![label, Span::styled("none on the binhost: compiles", yellow())];
+            if let Some(alt) = &info.bin_alternative {
+                spans.push(Span::raw(format!(" · prebuilt alternative: {alt}")));
+            }
+            Line::from(spans)
+        }
+        BinStatus::Compiles(diff) => Line::from(vec![
+            label,
+            Span::styled("compiles", yellow()),
+            Span::raw(format!(": nearest build differs in {}", diff.join(" "))),
+            Span::styled("  (b matches it)", dim()),
+        ]),
+    };
+    Some(line)
+}
+
+fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(current) = app.current_cp().map(str::to_owned) else {
+        let text = if app.loading {
+            "Loading the package list from Portage…"
+        } else {
+            "No package matches the search."
+        };
+        return message(f, area, text.into(), dim());
+    };
+    if let Some(err) = app.failed.get(&current) {
+        return message(f, area, format!("{current}: {err}"), Style::new().fg(Color::Red));
+    }
+    // Until the new details arrive, the previous ones stay (no flashing)
+    let (info, stale) = match app.cache.get(&current) {
+        Some(info) => {
+            app.last_shown = Some(current.clone());
+            (info.clone(), false)
+        }
+        None => match app.last_shown.as_ref().and_then(|cp| app.cache.get(cp)) {
+            Some(info) => (info.clone(), true),
+            None => return message(f, area, format!("Loading {current}…"), dim()),
+        },
+    };
+    let cp = info.cp.clone();
+    let on = app.flags_on(&cp, &info, None);
+    let status = bin_status(&info, &on);
+    let compile_flags: BTreeSet<String> = match &status {
+        BinStatus::Compiles(diff) => diff.iter().map(|d| d[1..].to_owned()).collect(),
+        _ => BTreeSet::new(),
+    };
+
+    // Header
+    let mut header = vec![
+        Line::from(vec![
+            Span::styled(info.cp.clone(), Style::new().bold()),
+            Span::raw(info.target.as_deref().map(|v| format!("  {v}")).unwrap_or_default()),
+        ]),
+        Line::raw(info.description.clone()),
+        Line::styled(info.homepage.clone(), dim()),
+        Line::from(vec![Span::styled("License    ", dim()), Span::raw(info.license.clone())]),
+        Line::from(vec![
+            Span::styled("Installed  ", dim()),
+            if info.installed.is_empty() {
+                Span::raw("no")
+            } else {
+                Span::styled(info.installed.join(", "), green())
+            },
+        ]),
+    ];
+    header.extend(binary_line(&info, &status));
+    if app.queue.contains(&cp) {
+        header.push(Line::styled("Queued for installation: A applies, c lists all changes", yellow()));
+    }
+    if app.remove.contains(&cp) {
+        header.push(Line::styled(
+            "Marked for removal: the preview (A) shows whether other packages need it",
+            Style::new().fg(Color::Red),
+        ));
+    }
+    if app.pending.keywords.contains(&cp) {
+        let staged = if app.saved.keywords.contains(&cp) { "" } else { " (staged)" };
+        header.push(Line::styled(format!("Testing versions (~{}) accepted{staged}", app.arch), yellow()));
+    } else if app.saved.keywords.contains(&cp) {
+        header.push(Line::styled("Testing versions no longer accepted after applying", yellow()));
+    } else if !info.visible {
+        header.push(Line::styled(
+            format!("No version can be installed now: see Status below. If it says ~{}, t accepts testing versions.", app.arch),
+            Style::new().fg(Color::Red),
+        ));
+    }
+
+    let header_h = header.len() as u16 + 2;
+    let versions_h = (info.versions.len() as u16 + 3).min(8);
+    let [head, vers, flags, desc] = Layout::vertical([
+        Constraint::Length(header_h),
+        Constraint::Length(versions_h),
+        Constraint::Min(3),
+        Constraint::Length(5),
+    ])
+    .areas(area);
+
+    let head_title = if stale {
+        Span::styled(format!(" Loading {current}… "), Style::new().fg(Color::Cyan))
+    } else {
+        Span::raw(" Package ")
+    };
+    f.render_widget(
+        Paragraph::new(header)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(head_title).border_style(dim())),
+        head,
+    );
+
+    // Versions, newest first. i = installed, > = what emerge would install
+    let rows: Vec<Row> = info
+        .versions
+        .iter()
+        .rev()
+        .map(|v| {
+            let target = info.target.as_deref() == Some(v.version.as_str());
+            let marker = format!("{}{}", if v.installed { "i" } else { " " }, if target { ">" } else { " " });
+            let status = if v.masks.is_empty() {
+                Span::styled("ok", green())
+            } else {
+                Span::styled(v.masks.join(", "), yellow())
+            };
+            Row::new(vec![
+                Cell::from(marker),
+                Cell::from(v.version.clone()),
+                Cell::from(v.slot.clone()),
+                Cell::from(v.repo.clone()),
+                Cell::from(Line::from(status)),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(2),
+            Constraint::Length(18),
+            Constraint::Length(8),
+            Constraint::Length(16),
+            Constraint::Min(10),
+        ],
+    )
+    .header(Row::new(vec!["", "Version", "Slot", "Repository", "Status"]).style(Style::new().bold()))
+    .block(block(" Versions (i installed, > would be installed) ".into(), false));
+    f.render_widget(table, vers);
+
+    // USE flags
+    app.areas.flags = flags;
+    let focused = app.focus == Focus::Flags && !stale;
+    if info.flags.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::styled("This package has no USE flags.", dim()))
+                .block(block(" USE flags ".into(), focused)),
+            flags,
+        );
+    } else {
+        let width = info.flags.iter().map(|fl| fl.name.len()).max().unwrap_or(0).min(30);
+        let items: Vec<ListItem> = info
+            .flags
+            .iter()
+            .map(|fl| {
+                let (on, mark) = app.flag_state(&cp, fl);
+                let name_style = if fl.locked() {
+                    dim()
+                } else if on {
+                    Style::new().fg(Color::Red).bold()
+                } else {
+                    Style::new().fg(Color::Blue)
+                };
+                let mut spans = vec![
+                    Span::styled(if on { "[x] " } else { "[ ] " }, if fl.locked() { dim() } else { Style::new() }),
+                    Span::styled(format!("{:<width$}", fl.name), name_style),
+                    Span::raw("  "),
+                ];
+                spans.push(match mark {
+                    Mark::Staged => Span::styled("changed", yellow().bold()),
+                    Mark::Removed => Span::styled("back to the default after applying", yellow()),
+                    Mark::Saved => Span::styled("gentoo-tui", dim()),
+                    Mark::None => Span::styled(fl.origin.clone(), dim()),
+                });
+                if compile_flags.contains(&fl.name) {
+                    spans.push(Span::styled("  ⚙ differs from the binary", Style::new().fg(Color::Magenta)));
+                } else if fl.installed.is_some_and(|inst| inst != on) {
+                    spans.push(Span::styled("  ≠ installed", Style::new().fg(Color::Magenta)));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(block(format!(" USE flags ({}) ", info.flags.len()), focused))
+            .highlight_style(if focused { Style::new().reversed() } else { Style::new() });
+        let mut state = if stale { ListState::default() } else { app.flags.clone() };
+        f.render_stateful_widget(list, flags, &mut state);
+        if !stale {
+            app.flags = state;
+        }
+    }
+
+    // The highlighted flag: description, and what switching it does
+    let selected = if stale { None } else { app.flags.selected() };
+    let text = selected
+        .and_then(|i| info.flags.get(i))
+        .map(|fl| {
+            let default = if fl.default { "on" } else { "off" };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(fl.name.clone(), Style::new().bold()),
+                    Span::styled(format!("   ebuild default: {default} · now set by: {}", fl.origin), dim()),
+                ]),
+                Line::raw(if fl.desc.is_empty() { "(no description)".into() } else { fl.desc.clone() }),
+            ];
+            if fl.locked() {
+                lines.push(Line::styled("Fixed by the profile: package.use cannot change it.", dim()));
+            } else {
+                let after = bin_status(&info, &app.flags_on(&cp, &info, Some(&fl.name)));
+                let line = match (&status, &after) {
+                    (_, BinStatus::Unused) => None,
+                    (BinStatus::Prebuilt, BinStatus::Prebuilt) => {
+                        Some(Line::styled("Switching it: still prebuilt (another binary build matches)", green()))
+                    }
+                    (_, BinStatus::Prebuilt) => Some(Line::styled("Switching it: prebuilt", green())),
+                    (BinStatus::Prebuilt, _) => {
+                        Some(Line::styled("Switching it: compiles (no binary build has that)", yellow()))
+                    }
+                    _ => Some(Line::styled("Switching it: still compiles", dim())),
+                };
+                lines.extend(line);
+            }
+            lines
+        })
+        .unwrap_or_default();
+    f.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .block(block(" Flag ".into(), false)),
+        desc,
+    );
+}
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let pending = app.pending_items().len();
+    let counts = format!(
+        " {}install {} · remove {} · USE {} · keywords {} ",
+        if app.update_world { "update · " } else { "" },
+        app.queue.len(),
+        app.remove.len(),
+        app.use_changes(),
+        app.keyword_changes()
+    );
+    let (chip, chip_colour) = match (&app.mode, app.focus) {
+        (Mode::Pending, _) => (" CHANGES ", Color::Magenta),
+        (Mode::Preview(_), _) => (" PREVIEW ", Color::Magenta),
+        (Mode::Running(_), _) => (" EMERGE ", Color::Magenta),
+        (Mode::News, _) => (" NEWS ", Color::Magenta),
+        (Mode::Security, _) => (" SECURITY ", Color::Red),
+        (_, Focus::Search) => (" SEARCH ", Color::Cyan),
+        (_, Focus::List) => (" LIST ", Color::Green),
+        (_, Focus::Flags) => (" FLAGS ", Color::Yellow),
+    };
+    let (text, style) = if !app.message.is_empty() {
+        (format!(" {}", app.message), yellow())
+    } else {
+        let hint = match app.focus {
+            _ if matches!(app.mode, Mode::Pending) => " ↑↓ move · x drop · X drop all · u undo · A apply · Esc close",
+            _ if matches!(app.mode, Mode::News) => " ↑↓ choose · PgDn scroll · m mark all read · Esc close",
+            _ if matches!(app.mode, Mode::Security) => " ↑↓ choose · f fix all · r recheck · Esc close",
+            Focus::Search => " Enter flags · ↑↓ move · Esc commands",
+            Focus::List if pending > 0 => " + install · − remove · Enter flags · c changes · A apply · u undo · ? help",
+            Focus::List => " / search · + install · − remove · Enter flags · U update system · ? help",
+            Focus::Flags => " Space switch · o only this · * whole group · b match binary · Esc back · ? help",
+        };
+        (hint.to_owned(), dim())
+    };
+    let unread = app.unread_news();
+    let news = if unread > 0 { format!(" {unread} unread news: N ") } else { String::new() };
+    let affecting = app.affecting();
+    let sec = match affecting {
+        0 => String::new(),
+        1 => " 1 security advisory: S ".to_owned(),
+        n => format!(" {n} security advisories: S "),
+    };
+    let [chip_area, left, sec_area, news_area, right] = Layout::horizontal([
+        Constraint::Length(chip.len() as u16),
+        Constraint::Min(0),
+        Constraint::Length(sec.chars().count() as u16),
+        Constraint::Length(news.chars().count() as u16),
+        Constraint::Length(counts.chars().count() as u16),
+    ])
+    .areas(area);
+    f.render_widget(
+        Paragraph::new(Span::styled(news, Style::new().fg(Color::Black).bg(Color::Yellow))),
+        news_area,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(sec, Style::new().fg(Color::White).bg(Color::Red).bold())),
+        sec_area,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(chip, Style::new().fg(Color::Black).bg(chip_colour).bold())),
+        chip_area,
+    );
+    f.render_widget(Paragraph::new(Line::styled(text, style)), left);
+    f.render_widget(Paragraph::new(Line::styled(counts, Style::new().fg(Color::Cyan))), right);
+}
+
+fn centered(area: Rect, percent_w: u16, percent_h: u16) -> Rect {
+    let w = area.width * percent_w / 100;
+    let h = area.height * percent_h / 100;
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn file_diff(lines: &mut Vec<Line<'static>>, path: &str, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    lines.push(Line::styled(path.to_owned(), Style::new().bold()));
+    let content = |t: &str| -> Vec<String> {
+        t.lines().filter(|l| !l.starts_with('#')).map(str::to_owned).collect()
+    };
+    let (old, new) = (content(old), content(new));
+    for l in old.iter().filter(|l| !new.contains(l)) {
+        lines.push(Line::styled(format!("  - {l}"), Style::new().fg(Color::Red)));
+    }
+    for l in new.iter().filter(|l| !old.contains(l)) {
+        lines.push(Line::styled(format!("  + {l}"), green()));
+    }
+    lines.push(Line::raw(""));
+}
+
+fn elapsed(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s >= 60 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn draw_preview(f: &mut Frame, view: &PreviewView) {
+    let area = centered(f.area(), 90, 85);
+    let plan = &view.plan;
+    let mut lines = Vec::new();
+    file_diff(&mut lines, USE_FILE, &plan.use_old, &plan.use_new);
+    file_diff(&mut lines, KW_FILE, &plan.kw_old, &plan.kw_new);
+
+    let mut ok = false;
+    match &view.preview {
+        None => {
+            lines.push(Line::styled(
+                format!("Asking emerge what it would do… {}", elapsed(view.started.elapsed())),
+                Style::new().fg(Color::Cyan),
+            ));
+            if plan.update_world {
+                lines.push(Line::styled(
+                    "A whole-system update takes emerge a minute or two to work out.",
+                    dim(),
+                ));
+            }
+        }
+        Some(p) => {
+            ok = p.ok;
+            if !p.entries.is_empty() {
+                let prebuilt = p.entries.iter().filter(|e| e.prebuilt()).count();
+                let compiles = p.entries.iter().filter(|e| e.compiles()).count();
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{} packages: ", p.entries.len()), Style::new().bold()),
+                    Span::styled(format!("{prebuilt} prebuilt"), green()),
+                    Span::raw(" · "),
+                    Span::styled(
+                        format!("{compiles} compile"),
+                        if compiles > 0 { yellow().bold() } else { dim() },
+                    ),
+                ]));
+                if compiles > 0 {
+                    let names: Vec<String> =
+                        p.entries.iter().filter(|e| e.compiles()).map(|e| e.short_name()).collect();
+                    lines.push(Line::from(vec![
+                        Span::styled("Compiles: ", yellow()),
+                        Span::raw(names.join(", ")),
+                    ]));
+                    let (total, unknown) = p.compile_time();
+                    let line = match (total.is_zero(), unknown) {
+                        (_, _) if p.history_note.is_some() => {
+                            Line::styled(p.history_note.clone().unwrap_or_default(), dim())
+                        }
+                        (true, _) => Line::styled("Compile time: unknown (never compiled here before)", dim()),
+                        (false, 0) => Line::from(vec![
+                            Span::styled("Compile time: ", yellow()),
+                            Span::styled(format!("about {}", history::short(total)), yellow().bold()),
+                            Span::styled(" going by the last builds here", dim()),
+                        ]),
+                        (false, n) => Line::from(vec![
+                            Span::styled("Compile time: ", yellow()),
+                            Span::styled(format!("at least {}", history::short(total)), yellow().bold()),
+                            Span::styled(
+                                format!(" ({n} never compiled here before)"),
+                                dim(),
+                            ),
+                        ]),
+                    };
+                    lines.push(line);
+                }
+                if !p.summary.is_empty() {
+                    lines.push(Line::styled(p.summary.clone(), dim()));
+                }
+                lines.push(Line::raw(""));
+                for (i, e) in p.entries.iter().enumerate() {
+                    let (kind, style) = if e.prebuilt() {
+                        ("prebuilt", green())
+                    } else if e.compiles() {
+                        ("compiles", yellow())
+                    } else if e.kind == "blocks" {
+                        ("blocker ", Style::new().fg(Color::Red))
+                    } else {
+                        ("        ", dim())
+                    };
+                    let mut spans = vec![
+                        Span::styled(format!("  {kind}  "), style),
+                        Span::styled(format!("{:<10}", e.action()), dim()),
+                        Span::styled(e.short_name(), Style::new().bold()),
+                    ];
+                    if let Some(old) = &e.replaces {
+                        spans.push(Span::styled(format!("  (replaces {old})"), dim()));
+                    }
+                    // A prebuilt package's flags matter only when they change
+                    if !e.details.is_empty() && (!e.prebuilt() || e.use_changed()) {
+                        spans.push(Span::raw(format!("  {}", e.details)));
+                    }
+                    if !e.size.is_empty() && e.size != "0 KiB" {
+                        spans.push(Span::styled(format!("  {}", e.size), dim()));
+                    }
+                    if let Some(Some(t)) = p.times.get(i) {
+                        spans.push(Span::styled(format!("  ~{}", history::short(*t)), yellow()));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                lines.push(Line::raw(""));
+            } else if p.ok && plan.remove.is_empty() && (!plan.depclean || plan.update_world || !plan.install.is_empty()) {
+                let text = if plan.update_world {
+                    "The system is up to date: nothing to install."
+                } else {
+                    "No packages to install: only the files above change."
+                };
+                lines.push(Line::styled(text, dim()));
+                lines.push(Line::raw(""));
+            }
+            if !plan.remove.is_empty() {
+                lines.push(Line::styled("Remove", Style::new().bold()));
+                for cp in &p.removable {
+                    lines.push(Line::from(vec![
+                        Span::styled("  removed   ", Style::new().fg(Color::Red)),
+                        Span::styled(cp.clone(), Style::new().bold()),
+                    ]));
+                }
+                for (pkg, by) in &p.kept {
+                    lines.push(Line::from(vec![
+                        Span::styled("  stays     ", yellow()),
+                        Span::styled(pkg.clone(), Style::new().bold()),
+                        Span::styled(format!("  needed by {}", by.join(", ")), dim()),
+                    ]));
+                }
+                if !p.removable.is_empty() {
+                    lines.push(Line::styled(
+                        "  Their own dependencies stay installed; a full emerge --depclean later removes the unneeded ones.",
+                        dim(),
+                    ));
+                }
+                lines.push(Line::raw(""));
+            }
+            if plan.depclean {
+                if p.cleanup.is_empty() {
+                    lines.push(Line::styled("Clean up: nothing to remove; every installed package is needed.", dim()));
+                } else {
+                    lines.push(Line::styled(
+                        format!(
+                            "Clean up: {} {} that nothing needs",
+                            p.cleanup.len(),
+                            if p.cleanup.len() == 1 { "package" } else { "packages" }
+                        ),
+                        Style::new().bold(),
+                    ));
+                    for cpv in &p.cleanup {
+                        lines.push(Line::from(vec![
+                            Span::styled("  removed   ", Style::new().fg(Color::Red)),
+                            Span::raw(cpv.clone()),
+                        ]));
+                    }
+                    lines.push(Line::styled(
+                        "  Check this list: something you use that is here is missing from your world set. \
+                         Press Esc, find it and queue it with + to keep it.",
+                        yellow(),
+                    ));
+                }
+                lines.push(Line::raw(""));
+            }
+            let note_style = if p.ok { yellow() } else { Style::new().fg(Color::Red) };
+            for n in &p.notes {
+                lines.push(Line::styled(n.clone(), note_style));
+            }
+            if !p.notes.is_empty() {
+                lines.push(Line::raw(""));
+            }
+        }
+    }
+
+    let footer = if ok && !view.has_work() {
+        Line::from(vec![
+            Span::raw("Nothing to do.   "),
+            Span::styled("Enter", Style::new().fg(Color::Cyan).bold()),
+            Span::raw(" or "),
+            Span::styled("Esc", Style::new().fg(Color::Cyan).bold()),
+            Span::raw(": back"),
+        ])
+    } else if ok {
+        Line::from(vec![
+            Span::styled("Enter", Style::new().fg(Color::Cyan).bold()),
+            Span::raw(": apply now (as root; sudo may ask for your password in the next screen)   "),
+            Span::styled("Esc", Style::new().fg(Color::Cyan).bold()),
+            Span::raw(": back   ↑↓ PgUp PgDn: scroll"),
+        ])
+    } else if view.preview.is_some() {
+        Line::from(vec![
+            Span::styled("emerge cannot do this as it stands (see above).  ", Style::new().fg(Color::Red)),
+            Span::styled("Esc", Style::new().fg(Color::Cyan).bold()),
+            Span::raw(": back"),
+        ])
+    } else {
+        Line::from(vec![Span::styled("Esc", Style::new().fg(Color::Cyan).bold()), Span::raw(": back")])
+    };
+
+    f.render_widget(Clear, area);
+    let outer = block(" Apply: preview ".into(), true);
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((view.scroll, 0)),
+        body,
+    );
+    f.render_widget(Paragraph::new(footer), foot);
+}
+
+fn vt_colour(c: vt100::Color) -> Color {
+    match c {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+fn draw_running(f: &mut Frame, runner: &mut Runner, history: Option<&History>) {
+    let area = f.area();
+    f.render_widget(Clear, area);
+    let [head, pane, foot] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    // Progress
+    let progress = runner.progress.lock().map(|p| p.clone()).unwrap_or_default();
+    let head_block = block(" Applying ".into(), true);
+    let head_inner = head_block.inner(head);
+    f.render_widget(head_block, head);
+    let [text_area, gauge_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(head_inner);
+    let (text, ratio) = match runner.finished {
+        Some((true, took)) => (
+            Line::styled(format!("✓ Finished in {}", elapsed(took)), green().bold()),
+            1.0,
+        ),
+        Some((false, took)) => {
+            let why = progress.error.clone().unwrap_or_else(|| "see the output below".into());
+            (
+                Line::styled(format!("✗ Stopped after {}: {why}", elapsed(took)), Style::new().fg(Color::Red).bold()),
+                0.0,
+            )
+        }
+        None => match &progress.current {
+            Some((n, m, package)) => (
+                Line::from(vec![
+                    Span::styled(format!("Emerging {n} of {m}: "), Style::new().bold()),
+                    Span::raw(package.clone()),
+                    Span::styled(format!("   {}", elapsed(runner.started.elapsed())), dim()),
+                    Span::styled(
+                        // A binary takes seconds; a compile with history gets its usual time
+                        match (
+                            history.and_then(|h| history::cp_of(package).and_then(|cp| h.estimate(cp))),
+                            progress.since,
+                        ) {
+                            (Some(usual), Some(since)) => format!(
+                                "   this one: {} of usually {}",
+                                elapsed(since.elapsed()),
+                                history::short(usual)
+                            ),
+                            _ => String::new(),
+                        },
+                        dim(),
+                    ),
+                ]),
+                (progress.completed as f64 / *m as f64).clamp(0.0, 1.0),
+            ),
+            None => (
+                Line::styled(
+                    format!(
+                        "Starting… sudo may ask for your password below   {}",
+                        elapsed(runner.started.elapsed())
+                    ),
+                    Style::new().fg(Color::Cyan),
+                ),
+                0.0,
+            ),
+        },
+    };
+    f.render_widget(Paragraph::new(text), text_area);
+    if runner.finished.is_some() {
+        if let Some(note) = &progress.config_note {
+            f.render_widget(
+                Paragraph::new(Line::styled(format!("{note} Run dispatch-conf to review them."), yellow())),
+                gauge_area,
+            );
+        }
+    } else {
+        f.render_widget(
+            Gauge::default()
+                .ratio(ratio)
+                .gauge_style(Style::new().fg(Color::Cyan))
+                .label(format!("{} done", progress.completed)),
+            gauge_area,
+        );
+    }
+
+    // The terminal
+    let title = if runner.scroll > 0 {
+        format!(" emerge (scrolled back {} lines) ", runner.scroll)
+    } else {
+        " emerge ".into()
+    };
+    let pane_block = block(title, runner.finished.is_none());
+    let inner = pane_block.inner(pane);
+    f.render_widget(pane_block, pane);
+    runner.resize(inner.height, inner.width);
+    if let Ok(parser) = runner.parser.lock() {
+        let screen = parser.screen();
+        let buf = f.buffer_mut();
+        for row in 0..inner.height {
+            for col in 0..inner.width {
+                let Some(cell) = screen.cell(row, col) else { continue };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let mut style = Style::new().fg(vt_colour(cell.fgcolor())).bg(vt_colour(cell.bgcolor()));
+                if cell.bold() {
+                    style = style.bold();
+                }
+                if cell.italic() {
+                    style = style.italic();
+                }
+                if cell.underline() {
+                    style = style.underlined();
+                }
+                if cell.inverse() {
+                    style = style.reversed();
+                }
+                let text = cell.contents();
+                if let Some(target) = buf.cell_mut((inner.x + col, inner.y + row)) {
+                    target.set_symbol(if text.is_empty() { " " } else { &text }).set_style(style);
+                }
+            }
+        }
+        if runner.finished.is_none() && runner.scroll == 0 && !screen.hide_cursor() {
+            let (row, col) = screen.cursor_position();
+            if row < inner.height && col < inner.width {
+                f.set_cursor_position((inner.x + col, inner.y + row));
+            }
+        }
+    }
+
+    let hint = if runner.finished.is_some() {
+        " Enter: back to the packages · PgUp PgDn: scroll"
+    } else {
+        " Keys go to the command (sudo password, prompts) · Ctrl-C interrupts · PgUp PgDn: scroll"
+    };
+    f.render_widget(Paragraph::new(Line::styled(hint, dim())), foot);
+}
+
+fn draw_pending(f: &mut Frame, app: &App) {
+    let area = centered(f.area(), 70, 60);
+    let items = app.pending_items();
+    let rows: Vec<ListItem> = items
+        .iter()
+        .map(|item| {
+            let world = "@world".to_owned();
+            let (kind, cp, what) = match item {
+                PendingItem::UpdateWorld => ("update  ", &world, "emerge --update --deep --newuse @world".to_owned()),
+                PendingItem::Depclean => ("clean up", &world, "emerge --depclean: remove what nothing needs".to_owned()),
+                PendingItem::Install(cp) => ("install ", cp, String::new()),
+                PendingItem::Remove(cp) => ("remove  ", cp, "if nothing else needs it".to_owned()),
+                PendingItem::Use(cp) => {
+                    let what = match app.pending.use_flags.get(cp) {
+                        Some(flags) => flags
+                            .iter()
+                            .map(|(f, on)| if *on { f.clone() } else { format!("-{f}") })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        None => "gentoo-tui's flags removed".into(),
+                    };
+                    ("USE     ", cp, what)
+                }
+                PendingItem::Keyword(cp) => {
+                    let what = if app.pending.keywords.contains(cp) {
+                        format!("accept ~{}", app.arch)
+                    } else {
+                        format!("stop accepting ~{}", app.arch)
+                    };
+                    ("testing ", cp, what)
+                }
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(kind, Style::new().fg(Color::Magenta)),
+                Span::styled(cp.clone(), Style::new().bold()),
+                Span::raw("  "),
+                Span::raw(what),
+            ]))
+        })
+        .collect();
+    let [list_area, help_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(block(String::new(), true).inner(area));
+    f.render_widget(Clear, area);
+    f.render_widget(block(format!(" Pending changes ({}) ", items.len()), true), area);
+    if items.is_empty() {
+        f.render_widget(Paragraph::new(Line::styled("Nothing pending.", dim())), list_area);
+    } else {
+        let mut state = ListState::default().with_selected(Some(app.pending_sel.min(items.len() - 1)));
+        f.render_stateful_widget(
+            List::new(rows).highlight_style(Style::new().reversed()),
+            list_area,
+            &mut state,
+        );
+    }
+    f.render_widget(
+        Paragraph::new(Line::styled("x drop · X drop all · u undo · A apply · Esc close", dim())),
+        help_area,
+    );
+}
+
+fn draw_security(f: &mut Frame, app: &App) {
+    let area = centered(f.area(), 90, 90);
+    f.render_widget(Clear, area);
+    let list = match &app.advisories {
+        None => {
+            let outer = block(" Security advisories ".to_owned(), true);
+            let inner = outer.inner(area);
+            f.render_widget(outer, area);
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    "Checking the installed packages against Gentoo's advisories (glsa-check)…",
+                    Style::new().fg(Color::Cyan),
+                )),
+                inner,
+            );
+            return;
+        }
+        Some(Err(e)) => {
+            let outer = block(" Security advisories ".to_owned(), true);
+            let inner = outer.inner(area);
+            f.render_widget(outer, area);
+            f.render_widget(
+                Paragraph::new(Line::styled(e.clone(), Style::new().fg(Color::Red))).wrap(Wrap { trim: false }),
+                inner,
+            );
+            return;
+        }
+        Some(Ok(list)) => list,
+    };
+    let outer = block(format!(" Security advisories ({} affect this system) ", list.len()), true);
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    if list.is_empty() {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::styled("✓ No advisory affects this system.", Style::new().fg(Color::Green).bold()),
+                Line::raw(""),
+                Line::styled(
+                    "Checked with glsa-check against the advisories in the last sync. \
+                     They are checked again after each apply; r checks now.",
+                    dim(),
+                ),
+            ])
+            .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+    let [list_area, text_area] =
+        Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(inner);
+    let items: Vec<ListItem> = list
+        .iter()
+        .map(|a| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{}  ", a.id), Style::new().fg(Color::Red)),
+                Span::raw(a.title.clone()),
+            ]))
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(Some(app.sec_sel));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(Block::new().borders(ratatui::widgets::Borders::RIGHT).border_style(dim()))
+            .highlight_style(Style::new().reversed()),
+        list_area,
+        &mut state,
+    );
+    if let Some(a) = list.get(app.sec_sel) {
+        let mut lines = vec![
+            Line::styled(a.title.clone(), Style::new().bold()),
+            Line::styled(a.packages.clone(), dim()),
+            Line::styled("f updates the affected packages (glsa-check --fix, as root)", yellow()),
+            Line::raw(""),
+        ];
+        lines.extend(a.details.lines().map(|l| Line::raw(l.to_owned())));
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((app.sec_scroll, 0))
+                .block(Block::new().padding(ratatui::widgets::Padding::horizontal(1))),
+            text_area,
+        );
+    }
+}
+
+fn draw_news(f: &mut Frame, app: &App) {
+    let area = centered(f.area(), 90, 90);
+    f.render_widget(Clear, area);
+    let outer = block(format!(" News ({} unread) ", app.unread_news()), true);
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let [list_area, text_area] =
+        Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(inner);
+
+    let items: Vec<ListItem> = app
+        .news
+        .iter()
+        .map(|n| {
+            let (mark, style) = if n.unread {
+                ("● ", Style::new().bold())
+            } else {
+                ("  ", dim())
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(mark, yellow()),
+                Span::styled(format!("{}  ", n.posted), dim()),
+                Span::styled(n.title.clone(), style),
+            ]))
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(Some(app.news_sel));
+    f.render_stateful_widget(
+        List::new(items)
+            .block(Block::new().borders(ratatui::widgets::Borders::RIGHT).border_style(dim()))
+            .highlight_style(Style::new().reversed()),
+        list_area,
+        &mut state,
+    );
+
+    if let Some(n) = app.news.get(app.news_sel) {
+        let mut lines = vec![
+            Line::styled(n.title.clone(), Style::new().bold()),
+            Line::styled(format!("{} · {} · {}", n.posted, n.author, n.repo), dim()),
+            Line::raw(""),
+        ];
+        lines.extend(n.body.lines().map(|l| Line::raw(l.to_owned())));
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((app.news_scroll, 0))
+                .block(Block::new().padding(ratatui::widgets::Padding::horizontal(1))),
+            text_area,
+        );
+    }
+}
+
+fn draw_help(f: &mut Frame) {
+    let area = centered(f.area(), 70, 90);
+    let key = |k: &str, what: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {k:<14}"), Style::new().fg(Color::Cyan)),
+            Span::raw(what.to_owned()),
+        ])
+    };
+    let bold = |t: &str| Line::styled(t.to_owned(), Style::new().bold());
+    let lines = vec![
+        bold("Search (where you start)"),
+        key("typing", "search names and descriptions (all words must match); ↑↓ move"),
+        key("Enter", "open the package's USE flags"),
+        key("Esc", "leave the search for the command keys below"),
+        key("Ctrl-U  Ctrl-W", "clear the search · delete its last word"),
+        Line::raw(""),
+        bold("Package list"),
+        key("/", "new search (Esc clears the current one)"),
+        key("↑ ↓  j k", "move; PgUp PgDn, g G for the ends"),
+        key("Enter  Tab", "go to the USE flags"),
+        key("+", "queue for installation (i toggles)"),
+        key("-", "unqueue; on an installed package, mark it for removal"),
+        key("U", "update the whole system (emerge -uDN @world), with a preview"),
+        key("D", "clean up: remove every package nothing needs (emerge --depclean)"),
+        key("N", "read Gentoo's news items (m marks them all read)"),
+        key("S", "security advisories (GLSA) that affect this system; f fixes them"),
+        key("t", "accept (or stop accepting) testing versions"),
+        key("b", "set the flags to the nearest binary build"),
+        key("I", "show installed packages only"),
+        Line::raw(""),
+        bold("USE flags"),
+        key("Space  Enter", "switch the flag for this package"),
+        key("d", "drop gentoo-tui's setting for the flag"),
+        key("o", "only this one on in its group (l10n_*, python_targets_*, ...)"),
+        key("*", "switch the whole group on or off"),
+        key("Esc  Tab", "back to the package list"),
+        Line::raw(""),
+        bold("Everywhere"),
+        key("c", "pending changes: x drops one, X drops all"),
+        key("u", "undo the last change"),
+        key("A", "apply: preview what emerge will do, then run it in a pane"),
+        key("q  Q", "quit (Q also when changes are not applied)"),
+        Line::raw(""),
+        bold("Marks"),
+        key("●  +  −", "installed · queued for installation · marked for removal"),
+        key("mouse", "click to select, click a highlighted flag to switch it, wheel scrolls"),
+        key("⚙", "this flag's setting is why the package compiles"),
+        key("≠ installed", "the installed copy was built with the other setting"),
+        Line::raw(""),
+        Line::styled(format!("gentoo-tui writes only {USE_FILE} and {KW_FILE}."), dim()),
+        Line::styled("Press any key to close.", dim()),
+    ];
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(" Help ".into(), true)),
+        area,
+    );
+}

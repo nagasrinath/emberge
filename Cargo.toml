@@ -1,0 +1,17 @@
+[package]
+name = "gentoo-tui"
+version = "0.1.0"
+edition = "2021"
+description = "A terminal interface for finding, configuring and installing Gentoo packages"
+license = "MIT"
+readme = "README.md"
+keywords = ["gentoo", "portage", "tui", "emerge", "package-manager"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+portable-pty = "0.9"
+vt100 = "0.15"

@@ -349,7 +349,7 @@ src/plain.rs       emberge --plain: text answers
 
 ## Roadmap
 
-- [ ] Ebuild in GURU
+- [ ] Ebuild in GURU (ready in `packaging/gentoo`, to be submitted)
 - [x] `package.mask` / `package.unmask` and `package.license` editing
 - [x] Overlay management (`eselect repository`)
 - [x] Per-package environment (`package.env`)

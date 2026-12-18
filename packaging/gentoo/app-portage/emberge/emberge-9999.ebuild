@@ -3,7 +3,7 @@
 
 EAPI=8
 
-PYTHON_COMPAT=( python3_{11..14} )
+PYTHON_COMPAT=( python3_{11..15} )
 RUST_MIN_VER="1.88.0"
 
 inherit cargo optfeature python-single-r1
@@ -41,6 +41,12 @@ RDEPEND="
 "
 
 QA_FLAGS_IGNORED="usr/bin/${PN}"
+
+# Both eclasses have a pkg_setup: run each
+pkg_setup() {
+	python-single-r1_pkg_setup
+	rust_pkg_setup
+}
 
 src_unpack() {
 	if [[ ${PV} == 9999 ]]; then

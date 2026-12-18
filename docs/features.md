@@ -60,8 +60,11 @@
   an overlay are flagged, because Gentoo's developers have not reviewed
   them, and `e` reads each one's ebuild before you run it.
 - **Build-time estimates:** each compile shows how long it usually takes on
-  your machine, from `/var/log/emerge.log`. Only real compiles are counted,
-  not binary installs.
+  your machine. With [emlop](https://github.com/vincentdephily/emlop)
+  installed, the preview passes emerge's plan to `emlop predict`; without it,
+  emberge reads `/var/log/emerge.log` itself, counting only real compiles,
+  not binary installs. Either way, reading the log needs the `portage`
+  group.
 - **Runs in the interface:** emerge runs as root in a pane inside emberge,
   with "Emerging 3 of 19" progress. sudo's password prompt and emerge's
   questions appear right there. With `--jobs`, every package being built is

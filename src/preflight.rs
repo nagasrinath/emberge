@@ -129,6 +129,9 @@ pub struct Preview {
     pub times: Vec<Option<std::time::Duration>>,
     /// Why there are no estimates, if there are none
     pub history_note: Option<String>,
+    /// Where the estimates come from: "emlop" or emberge's own reading of
+    /// emerge.log
+    pub times_from: &'static str,
     /// Changes emerge says it needs (autounmask), which a key can stage
     pub suggestions: Vec<Suggestion>,
 }
@@ -502,9 +505,34 @@ pub fn run(plan: &Plan) -> Preview {
                 .map(|l| l.to_string())
                 .collect();
         }
-        if entries.iter().any(Entry::compiles) {
+        // emlop's predictions when it is installed; else emberge's own
+        let emlop = entries
+            .iter()
+            .any(Entry::compiles)
+            .then(|| crate::history::emlop_predict(&text))
+            .flatten();
+        if let Some(Ok(predicted)) = &emlop {
+            preview.times = entries
+                .iter()
+                .map(|e| {
+                    // cat/pkg-1.0:slot/sub::repo -> cat/pkg-1.0, as emlop names it
+                    let name = e.package.split("::").next().unwrap_or(&e.package);
+                    let name = name.split(':').next().unwrap_or(name);
+                    e.compiles()
+                        .then(|| predicted.get(name).copied().flatten())
+                        .flatten()
+                })
+                .collect();
+            preview.times_from = "emlop";
+        } else if entries.iter().any(Entry::compiles) {
             match crate::history::History::load() {
                 Ok(history) => {
+                    // emlop failed where emberge could read the log: say so
+                    if let Some(Err(e)) = &emlop {
+                        notes.push(format!(
+                            "emlop could not predict build times ({e}); using emerge.log directly"
+                        ));
+                    }
                     preview.times = entries
                         .iter()
                         .map(|e| {

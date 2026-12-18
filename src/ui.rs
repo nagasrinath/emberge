@@ -1239,7 +1239,14 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                                 format!("about {}", history::short(total)),
                                 yellow().bold(),
                             ),
-                            Span::styled(" going by the last builds here", dim()),
+                            Span::styled(
+                                if p.times_from == "emlop" {
+                                    " predicted by emlop"
+                                } else {
+                                    " going by the last builds here"
+                                },
+                                dim(),
+                            ),
                         ]),
                         (false, n) => Line::from(vec![
                             Span::styled("Compile time: ", yellow()),
@@ -1247,7 +1254,17 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                                 format!("at least {}", history::short(total)),
                                 yellow().bold(),
                             ),
-                            Span::styled(format!(" ({n} never compiled here before)"), dim()),
+                            Span::styled(
+                                format!(
+                                    " ({n} never compiled here before{})",
+                                    if p.times_from == "emlop" {
+                                        "; predicted by emlop"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                dim(),
+                            ),
                         ]),
                     };
                     lines.push(line);

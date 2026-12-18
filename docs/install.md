@@ -7,7 +7,8 @@
 - Rust (stable) to build it
 - `sudo` or `doas` to apply changes
 - Optional: `app-portage/gentoolkit` for the security advisories
-  (`glsa-check`), and `app-eselect/eselect-repository` for overlays
+  (`glsa-check`), `app-eselect/eselect-repository` for overlays, and
+  `app-portage/emlop` for better build-time predictions
 - Optional: membership of the `portage` group for build-time estimates:
   `sudo usermod -aG portage $USER`, then log in again
 

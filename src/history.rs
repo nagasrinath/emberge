@@ -126,6 +126,59 @@ impl History {
     }
 }
 
+/// Predicted merge times from emlop (app-portage/emlop), given emerge's
+/// --pretend output: package-version (as emerge writes it) -> seconds, or
+/// None where emlop has no history and only guesses. None when emlop is not
+/// installed; an error when it ran and failed (often: emerge.log is not
+/// readable).
+pub fn emlop_predict(pretend: &str) -> Option<Result<HashMap<String, Option<Duration>>, String>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("emlop")
+        .args([
+            "predict",
+            "--show",
+            "m",
+            "--output",
+            "tab",
+            "--duration",
+            "s",
+            "--color",
+            "n",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(pretend.as_bytes());
+    }
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return Some(Err(format!("emlop: {e}"))),
+    };
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let line = err.lines().next().unwrap_or("failed").trim();
+        return Some(Err(line.trim_start_matches("[ERROR emlop] ").to_owned()));
+    }
+    Some(Ok(parse_emlop(&String::from_utf8_lossy(&output.stdout))))
+}
+
+/// "cat/pkg-1.0\t64" (known) and "cat/pkg-1.0\t30?" (a guess)
+fn parse_emlop(text: &str) -> HashMap<String, Option<Duration>> {
+    text.lines()
+        .filter_map(|l| {
+            let (pkg, secs) = l.split_once('\t')?;
+            let secs = secs.split('\t').next()?.trim();
+            let known = !secs.ends_with('?');
+            let n: u64 = secs.trim_end_matches('?').parse().ok()?;
+            Some((pkg.trim().to_owned(), known.then(|| Duration::from_secs(n))))
+        })
+        .collect()
+}
+
 /// "45s", "12m", "1h 05m"
 pub fn short(d: Duration) -> String {
     let s = d.as_secs();
@@ -142,6 +195,19 @@ pub fn short(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_emlop_predictions() {
+        // As emlop 0.9 writes it: --output tab --duration s
+        let out = "app-portage/emlop-0.1.0_p20180221\t64\nsys-devel/gcc-14.2.0-1\t10?\napp-misc/never-seen-1.0\t30?\n";
+        let map = parse_emlop(out);
+        assert_eq!(
+            map["app-portage/emlop-0.1.0_p20180221"],
+            Some(Duration::from_secs(64))
+        );
+        assert_eq!(map["app-misc/never-seen-1.0"], None);
+        assert_eq!(map.len(), 3);
+    }
 
     #[test]
     fn splits_versions() {

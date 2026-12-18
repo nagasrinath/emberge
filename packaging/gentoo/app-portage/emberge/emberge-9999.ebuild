@@ -64,6 +64,7 @@ src_install() {
 
 pkg_postinst() {
 	optfeature "security advisories (S)" app-portage/gentoolkit
+	optfeature "build-time predictions" app-portage/emlop
 	optfeature "overlay management (O)" app-eselect/eselect-repository
 	optfeature "desktop notifications when emerge ends" x11-libs/libnotify
 	optfeature "running emerge as root without sudo" app-admin/doas

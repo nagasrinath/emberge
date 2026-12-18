@@ -42,6 +42,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::News => draw_news(f, app),
         Mode::Security => draw_security(f, app),
         Mode::Settings => draw_settings(f, app),
+        Mode::Overlays => draw_overlays(f, app),
         Mode::Help => draw_help(f),
         Mode::Normal => {}
     }
@@ -565,6 +566,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         (Mode::News, _) => (" NEWS ", Color::Magenta),
         (Mode::Security, _) => (" SECURITY ", Color::Red),
         (Mode::Settings, _) => (" SETTINGS ", Color::Blue),
+        (Mode::Overlays, _) => (" OVERLAYS ", Color::Blue),
         (_, Focus::Search) => (" SEARCH ", Color::Cyan),
         (_, Focus::List) => (" LIST ", Color::Green),
         (_, Focus::Flags) => (" FLAGS ", Color::Yellow),
@@ -576,6 +578,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         let hint = match app.focus {
             _ if matches!(app.mode, Mode::Pending) => " ↑↓ move · x drop · X drop all · u undo · A apply · Esc close",
             _ if matches!(app.mode, Mode::News) => " ↑↓ choose · PgDn scroll · m mark all read · Esc close",
+            _ if matches!(app.mode, Mode::Overlays) => {
+                " ↑↓ choose · Space enable/disable · / filter · s sync all · A apply · Esc close"
+            }
             _ if matches!(app.mode, Mode::Settings) => {
                 " ↑↓ choose · Tab switch side · Space set · / filter · r reset · A apply · Esc close"
             }
@@ -693,6 +698,25 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
         &plan.make_conf_old,
         &plan.make_conf_new,
     );
+    for (names, what) in [
+        (
+            &plan.repo_enable,
+            "enabled with eselect repository and synced, before anything else",
+        ),
+        (
+            &plan.repo_disable,
+            "disabled at the end (eselect repository disable; the files stay)",
+        ),
+    ] {
+        if !names.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("Overlays ", Style::new().bold()),
+                Span::raw(names.join(", ")),
+                Span::styled(format!(": {what}"), dim()),
+            ]));
+            lines.push(Line::raw(""));
+        }
+    }
     if !plan.legacy.is_empty() {
         lines.push(Line::styled(
             "Also moves the settings in zz-gentoo-tui (emberge's old name) to zz-emberge, unchanged.",
@@ -838,8 +862,10 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
             {
                 let text = if plan.update_world {
                     "The system is up to date: nothing to install."
-                } else {
+                } else if plan.files_change() || plan.globals_change() {
                     "No packages to install: only the files above change."
+                } else {
+                    "No packages to install."
                 };
                 lines.push(Line::styled(text, dim()));
                 lines.push(Line::raw(""));
@@ -1177,6 +1203,14 @@ fn draw_pending(f: &mut Frame, app: &App) {
                         format!("stop accepting ~{}", app.arch)
                     };
                     ("testing ", cp, what)
+                }
+                PendingItem::RepoEnable(name) => (
+                    "overlay ",
+                    name,
+                    "enable with eselect repository, then sync".to_owned(),
+                ),
+                PendingItem::RepoDisable(name) => {
+                    ("overlay ", name, "disable (its files stay)".to_owned())
                 }
                 PendingItem::Mask(atom) => {
                     let what = if app.pending.mask.contains(atom) {
@@ -1528,6 +1562,112 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
     );
 }
 
+fn draw_overlays(f: &mut Frame, app: &mut App) {
+    let area = centered(f.area(), 92, 90);
+    f.render_widget(Clear, area);
+    let enabled = app.repo_info.as_ref().map_or(0, |i| i.enabled.len());
+    let outer = block(format!(" Overlays ({enabled} enabled) "), true);
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let Some(info) = &app.repo_info else {
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                "Reading the overlays (eselect repository)…",
+                Style::new().fg(Color::Cyan),
+            )),
+            inner,
+        );
+        return;
+    };
+    let [head, list_area, foot] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let mut header = vec![Line::styled(
+        "Overlays add packages Gentoo does not ship. Unofficial ones are not reviewed by \
+         Gentoo: enable those you trust.",
+        dim(),
+    )];
+    if let Some(note) = &info.note {
+        header.push(Line::styled(note.clone(), Style::new().fg(Color::Red)));
+    }
+    header.push(if app.repo_typing || !app.repo_filter.is_empty() {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::new().fg(Color::Cyan)),
+            Span::raw(app.repo_filter.clone()),
+            Span::styled(
+                if app.repo_typing { "█" } else { "" },
+                Style::new().fg(Color::Cyan),
+            ),
+        ])
+    } else {
+        Line::styled("/ filters by name and description", dim())
+    });
+    f.render_widget(Paragraph::new(header).wrap(Wrap { trim: true }), head);
+
+    let rows = info.rows(&app.repo_filter);
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::styled("Nothing matches the filter", dim())),
+            list_area,
+        );
+        return;
+    }
+    let name_width = rows.iter().map(|r| r.name.len()).max().unwrap_or(0).min(26);
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|r| {
+            let (mark, mark_style) = if app.repo_enable.contains(&r.name) {
+                ("+ ", yellow().bold())
+            } else if app.repo_disable.contains(&r.name) {
+                ("− ", Style::new().fg(Color::Red).bold())
+            } else if r.enabled.is_some() {
+                ("● ", green())
+            } else {
+                ("  ", Style::new())
+            };
+            let tag = if r.official { "official " } else { "         " };
+            let count = match &r.enabled {
+                Some(e) => format!("{:>4} installed  ", e.installed),
+                None => " ".repeat(16),
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(mark, mark_style),
+                Span::styled(format!("{:<name_width$}  ", r.name), Style::new().bold()),
+                Span::styled(tag, Style::new().fg(Color::Cyan)),
+                Span::styled(count, dim()),
+                Span::styled(r.description.clone(), dim()),
+            ]))
+        })
+        .collect();
+    if app.repo_sel.selected().is_none_or(|s| s >= items.len()) {
+        app.repo_sel.select(Some(0));
+    }
+    if let Some(r) = app.repo_sel.selected().and_then(|i| rows.get(i)) {
+        let mut spans = vec![Span::styled(format!("{}  ", r.name), Style::new().bold())];
+        if !r.quality.is_empty() {
+            spans.push(Span::styled(format!("quality: {}  ", r.quality), dim()));
+        }
+        if let Some(e) = &r.enabled {
+            if !e.location.is_empty() {
+                spans.push(Span::styled(format!("{}  ", e.location), dim()));
+            }
+        }
+        spans.push(Span::styled(
+            r.homepage.clone(),
+            Style::new().fg(Color::Cyan),
+        ));
+        f.render_widget(Paragraph::new(Line::from(spans)), foot);
+    }
+    f.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().reversed()),
+        list_area,
+        &mut app.repo_sel,
+    );
+}
+
 fn draw_security(f: &mut Frame, app: &App) {
     let area = centered(f.area(), 90, 90);
     f.render_widget(Clear, area);
@@ -1716,6 +1856,7 @@ fn draw_help(f: &mut Frame) {
             "clean up: remove every package nothing needs (emerge --depclean)",
         ),
         key("N", "read Gentoo's news items (m marks them all read)"),
+        key("O", "overlays: enable or disable them (eselect repository); s syncs all"),
         key(
             "G",
             "system-wide settings: profile, global USE, VIDEO_CARDS, L10N, jobs...",

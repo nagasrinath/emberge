@@ -79,6 +79,7 @@ pub struct PkgInfo {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Response {
     Globals(crate::settings::Globals),
+    Repos(crate::repos::RepoInfo),
     List {
         arch: String,
         packages: Vec<PkgEntry>,
@@ -161,6 +162,10 @@ impl Bridge {
 
     pub fn globals(&self) {
         let _ = self.requests.send("globals".into());
+    }
+
+    pub fn repos(&self) {
+        let _ = self.requests.send("repos".into());
     }
 }
 

@@ -94,6 +94,11 @@ match the binary, and the preview confirms that all 3 packages are prebuilt.
 - **`-` removes a package**, but only if nothing needs it. The preview shows
   what keeps it installed.
 - **`N` news:** Gentoo's news items, with the unread count in the status bar.
+- **`O` overlays:** every overlay in Gentoo's list, with its description,
+  whether it is official, and how many of your installed packages come from
+  it. Space stages enabling one, which runs `eselect repository enable` and a
+  sync before anything else, or disabling one (its files stay). `s` syncs
+  all repositories.
 - **`S` security advisories (GLSA):** the ones that affect your installed
   packages, checked in the background, and fixed with `f`.
 
@@ -108,7 +113,7 @@ Mouse support is included, and narrow terminals get a stacked layout.
 - Rust (stable) to build it
 - `sudo` or `doas` to apply changes
 - Optional: `app-portage/gentoolkit` for the security advisories
-  (`glsa-check`)
+  (`glsa-check`), and `app-eselect/eselect-repository` for overlays
 - Optional: membership of the `portage` group for build-time estimates:
   `sudo usermod -aG portage $USER`, then log in again
 
@@ -152,6 +157,7 @@ keys.
 | `U` | Update the whole system |
 | `D` | Clean up unneeded packages |
 | `G` | System settings |
+| `O` | Overlays |
 | `N` | News |
 | `S` | Security advisories |
 | `I` | Show installed packages only |
@@ -184,8 +190,12 @@ emberge is careful about what it touches:
   is written if `make.conf` changed since emberge read it. A profile change
   runs `eselect profile set`.
 
+- **Overlays** are enabled and disabled through `eselect repository`, so
+  `/etc/portage/repos.conf/eselect-repo.conf` changes the same way as when
+  you run it yourself. Overlays you added by hand are left alone.
+
 - **Root steps** run in a visible pane, after the preview. These are writing
-  the files, `emerge`, `eselect` and `glsa-check --fix`.
+  the files, `emerge`, `eselect`, `emaint sync` and `glsa-check --fix`.
 
 Portage handles the two kinds of `make.conf` variables differently, and
 emberge follows it. `USE`, `FEATURES` and `ACCEPT_KEYWORDS` add to the
@@ -214,13 +224,14 @@ src/settings.rs    make.conf variables: reading, rewriting, each switch's state
 src/history.rs     build times from emerge.log
 src/news.rs        news items
 src/security.rs    security advisories (glsa-check)
+src/repos.rs       overlays (eselect repository, Gentoo's repositories.xml)
 ```
 
 ## Roadmap
 
 - [ ] Ebuild in GURU
 - [x] `package.mask` / `package.unmask` and `package.license` editing
-- [ ] Overlay management (`eselect repository`)
+- [x] Overlay management (`eselect repository`)
 - [ ] Per-package environment (`package.env`)
 - [ ] Configurable keys and colours
 

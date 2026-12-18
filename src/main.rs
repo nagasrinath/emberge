@@ -3,6 +3,7 @@ mod history;
 mod news;
 mod portage;
 mod preflight;
+mod repos;
 mod runner;
 mod security;
 mod settings;

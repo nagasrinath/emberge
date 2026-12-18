@@ -227,6 +227,9 @@ pub struct Plan {
     pub profile: Option<String>,
     /// Old-name files to replace with the new ones
     pub legacy: Vec<String>,
+    /// Overlays to enable with eselect repository (and sync), and to disable
+    pub repo_enable: Vec<String>,
+    pub repo_disable: Vec<String>,
 }
 
 impl Plan {
@@ -388,6 +391,16 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
             .collect::<Vec<_>>()
             .join(" ")
     };
+    // New overlays first, synced, so what is installed next can come from them
+    if !plan.repo_enable.is_empty() {
+        lines.push(format!(
+            "eselect repository enable {}",
+            quoted(&plan.repo_enable)
+        ));
+        for repo in &plan.repo_enable {
+            lines.push(format!("emaint sync --repo {}", sh_quote(repo)));
+        }
+    }
     if plan.update_world {
         let mut args = vec![
             "--update".to_owned(),
@@ -415,6 +428,13 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
     }
     if cleanup {
         lines.push(format!("emerge --depclean{ask}"));
+    }
+    if !plan.repo_disable.is_empty() {
+        // Its files stay in place: eselect repository remove would delete them
+        lines.push(format!(
+            "eselect repository disable {}",
+            quoted(&plan.repo_disable)
+        ));
     }
     Ok(lines.join("\n") + "\n")
 }
@@ -456,6 +476,8 @@ mod tests {
             make_conf_new: String::new(),
             profile: None,
             legacy: Vec::new(),
+            repo_enable: Vec::new(),
+            repo_disable: Vec::new(),
         }
     }
 
@@ -541,6 +563,20 @@ mod tests {
         );
         assert_eq!(atom_cp(">=www-client/firefox-162.0"), "www-client/firefox");
         assert_eq!(atom_cp("=dev-python/seaborn-0.13.2"), "dev-python/seaborn");
+    }
+
+    #[test]
+    fn overlays_are_enabled_first_and_disabled_last() {
+        let mut p = plan();
+        p.repo_enable = vec!["guru".into()];
+        p.repo_disable = vec!["kde".into()];
+        let s = script(&p, &[], false, false).unwrap();
+        let enable = s
+            .find("eselect repository enable 'guru'\nemaint sync --repo 'guru'")
+            .unwrap();
+        let disable = s.find("eselect repository disable 'kde'").unwrap();
+        let emerge = s.find("emerge --verbose 'app-editors/neovim'").unwrap();
+        assert!(enable < emerge && emerge < disable);
     }
 
     #[test]

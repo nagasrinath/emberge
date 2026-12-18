@@ -8,6 +8,8 @@ a line of its own:
                 and the binary packages available for it
     globals     the profiles to choose from, and the system-wide settings
                 emberge edits in make.conf, with the profile's defaults
+    repos       the enabled repositories (overlays) and the ones that can be
+                enabled with eselect repository, from Gentoo's list
 
 Portage itself answers, so masks, keywords and USE flags mean exactly what
 emerge thinks they mean.
@@ -477,6 +479,73 @@ def main():
             "memory_gib": memory // 2**30,
         }
 
+    def repos():
+        import configparser
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        xml_path = os.path.join(cache, "eselect-repo", "repositories.xml")
+        note = None
+        if not os.path.exists(xml_path):
+            # eselect repository downloads Gentoo's list into the cache
+            try:
+                subprocess.run(
+                    ["eselect", "repository", "list"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=60,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as e:
+                note = f"Could not run eselect repository: {e}"
+        available = []
+        try:
+            for repo in ET.parse(xml_path).getroot().findall("repo"):
+                available.append({
+                    "name": repo.findtext("name") or "",
+                    "description": " ".join((repo.findtext("description") or "").split()),
+                    "homepage": repo.findtext("homepage") or "",
+                    "quality": repo.get("quality", ""),
+                    "official": repo.get("status") == "official",
+                })
+        except (OSError, ET.ParseError) as e:
+            note = note or (
+                "Gentoo's list of overlays is not available: install app-eselect/eselect-repository "
+                f"and check the network ({type(e).__name__})"
+            )
+
+        managed = set()
+        conf = os.path.join(portage_dir, "repos.conf")
+        files = config_files(conf) if os.path.isdir(conf) else [conf]
+        for path in files:
+            if not path.endswith("eselect-repo.conf"):
+                continue
+            parser = configparser.ConfigParser(interpolation=None)
+            try:
+                parser.read(path, encoding="utf-8")
+                managed.update(parser.sections())
+            except configparser.Error:
+                pass
+
+        counts = {}
+        for cpv in vardb.cpv_all():
+            try:
+                repo = vardb.aux_get(cpv, ["repository"])[0] or "unknown"
+            except Exception:
+                continue
+            counts[repo] = counts.get(repo, 0) + 1
+        enabled = [
+            {
+                "name": name,
+                "location": portdb.getRepositoryPath(name) or "",
+                "managed": name in managed,
+                "installed": counts.get(name, 0),
+            }
+            for name in portdb.getRepositories()
+        ]
+        return {"kind": "repos", "available": available, "enabled": enabled, "note": note}
+
     for line in sys.stdin:
         request = line.strip()
         if not request:
@@ -489,6 +558,8 @@ def main():
                 answer = info(arg)
             elif command == "globals":
                 answer = globals_()
+            elif command == "repos":
+                answer = repos()
             else:
                 raise ValueError(f"unknown request {command!r}")
         except Exception as e:

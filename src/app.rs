@@ -20,6 +20,7 @@ use crate::history::History;
 use crate::news::{self, NewsItem};
 use crate::portage::{Bridge, Flag, PkgEntry, PkgInfo, Response};
 use crate::preflight::{self, Preview};
+use crate::repos::RepoInfo;
 use crate::runner::Runner;
 use crate::security::{self, Advisory};
 use crate::settings::{self, Globals};
@@ -91,6 +92,7 @@ pub enum Mode {
     News,
     Security,
     Settings,
+    Overlays,
     Help,
 }
 
@@ -137,7 +139,10 @@ pub struct PreviewView {
 impl PreviewView {
     /// Whether applying would change anything (once the preview is known)
     pub fn has_work(&self) -> bool {
-        let files = self.plan.files_change() || self.plan.globals_change();
+        let files = self.plan.files_change()
+            || self.plan.globals_change()
+            || !self.plan.repo_enable.is_empty()
+            || !self.plan.repo_disable.is_empty();
         match &self.preview {
             Some(p) => {
                 files || !p.entries.is_empty() || !p.removable.is_empty() || !p.cleanup.is_empty()
@@ -175,6 +180,8 @@ pub enum BinStatus {
 
 /// One staged change, as listed in the pending panel
 pub enum PendingItem {
+    RepoEnable(String),
+    RepoDisable(String),
     Mask(String),
     Unmask(String),
     /// Licenses accepted for a package
@@ -199,6 +206,8 @@ struct Snapshot {
     depclean: bool,
     make_conf: String,
     profile_new: Option<String>,
+    repo_enable: BTreeSet<String>,
+    repo_disable: BTreeSet<String>,
 }
 
 /// Where things were drawn, for the mouse
@@ -296,6 +305,14 @@ pub struct App {
     pub settings_view: SettingsView,
     /// The running apply changes make.conf or the profile
     applying_globals: bool,
+    /// The overlays, asked for when the overlays screen opens
+    pub repo_info: Option<RepoInfo>,
+    repo_asked: bool,
+    pub repo_sel: ListState,
+    pub repo_filter: String,
+    pub repo_typing: bool,
+    pub repo_enable: BTreeSet<String>,
+    pub repo_disable: BTreeSet<String>,
     pub areas: Areas,
     pub pending_sel: usize,
     pub message: String,
@@ -418,6 +435,13 @@ impl App {
             profile_new: None,
             settings_view: SettingsView::default(),
             applying_globals: false,
+            repo_info: None,
+            repo_asked: false,
+            repo_sel: ListState::default().with_selected(Some(0)),
+            repo_filter: String::new(),
+            repo_typing: false,
+            repo_enable: BTreeSet::new(),
+            repo_disable: BTreeSet::new(),
             areas: Areas::default(),
             pending_sel: 0,
             message: String::new(),
@@ -495,7 +519,15 @@ impl App {
     pub fn settings_changes(&self) -> usize {
         self.pending_items()
             .iter()
-            .filter(|i| matches!(i, PendingItem::Setting(_) | PendingItem::Profile(_)))
+            .filter(|i| {
+                matches!(
+                    i,
+                    PendingItem::Setting(_)
+                        | PendingItem::Profile(_)
+                        | PendingItem::RepoEnable(_)
+                        | PendingItem::RepoDisable(_)
+                )
+            })
             .count()
     }
 
@@ -797,6 +829,7 @@ impl App {
                     }
                     self.globals = Some(globals);
                 }
+                Response::Repos(info) => self.repo_info = Some(info),
                 Response::Info(info) => {
                     self.in_flight.remove(&info.cp);
                     self.cache.insert(info.cp.clone(), info);
@@ -1164,6 +1197,8 @@ impl App {
             depclean: self.depclean,
             make_conf: self.make_conf.clone(),
             profile_new: self.profile_new.clone(),
+            repo_enable: self.repo_enable.clone(),
+            repo_disable: self.repo_disable.clone(),
         });
         if self.history.len() > UNDO_LIMIT {
             self.history.remove(0);
@@ -1180,6 +1215,8 @@ impl App {
                 self.depclean = s.depclean;
                 self.make_conf = s.make_conf;
                 self.profile_new = s.profile_new;
+                self.repo_enable = s.repo_enable;
+                self.repo_disable = s.repo_disable;
                 self.message = "Undone".into();
             }
             None => self.message = "Nothing to undo".into(),
@@ -1188,6 +1225,18 @@ impl App {
 
     pub fn pending_items(&self) -> Vec<PendingItem> {
         let mut items = Vec::new();
+        items.extend(
+            self.repo_enable
+                .iter()
+                .cloned()
+                .map(PendingItem::RepoEnable),
+        );
+        items.extend(
+            self.repo_disable
+                .iter()
+                .cloned()
+                .map(PendingItem::RepoDisable),
+        );
         items.extend(
             self.pending
                 .mask
@@ -1288,6 +1337,12 @@ impl App {
                     self.pending.keywords.remove(cp);
                 }
             }
+            PendingItem::RepoEnable(name) => {
+                self.repo_enable.remove(name);
+            }
+            PendingItem::RepoDisable(name) => {
+                self.repo_disable.remove(name);
+            }
             PendingItem::Mask(atom) => {
                 if self.saved.mask.contains(atom) {
                     self.pending.mask.insert(atom.clone());
@@ -1335,6 +1390,8 @@ impl App {
             || self.depclean
             || self.make_conf != self.make_conf_saved
             || self.profile_new.is_some()
+            || !self.repo_enable.is_empty()
+            || !self.repo_disable.is_empty()
     }
 
     fn build_plan(&self) -> Plan {
@@ -1363,6 +1420,8 @@ impl App {
             make_conf_old: self.make_conf_saved.clone(),
             make_conf_new: self.make_conf.clone(),
             profile: self.profile_new.clone(),
+            repo_enable: self.repo_enable.iter().cloned().collect(),
+            repo_disable: self.repo_disable.iter().cloned().collect(),
             legacy: stage::legacy_present()
                 .into_iter()
                 .map(String::from)
@@ -1470,6 +1529,8 @@ impl App {
         if success {
             self.queue.clear();
             self.remove.clear();
+            self.repo_enable.clear();
+            self.repo_disable.clear();
             self.update_world = false;
             self.depclean = false;
             self.history.clear();
@@ -1488,6 +1549,9 @@ impl App {
             }
         }
         self.applying_globals = false;
+        // The overlays may have changed (or been synced)
+        self.repo_info = None;
+        self.repo_asked = false;
         self.news = news::load(&self.repos);
         self.news_sel = self.news_sel.min(self.news.len().saturating_sub(1));
         self.check_security();
@@ -1674,6 +1738,10 @@ impl App {
                 self.key_settings(key);
                 return Ok(());
             }
+            Mode::Overlays => {
+                self.key_overlays(key);
+                return Ok(());
+            }
             Mode::Running(_) | Mode::Normal => {}
         }
         match self.focus {
@@ -1695,6 +1763,110 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Space on an overlay: stage enabling or disabling it, or undo that
+    fn toggle_overlay(&mut self) {
+        let Some(info) = &self.repo_info else { return };
+        let rows = info.rows(&self.repo_filter);
+        let Some(row) = self.repo_sel.selected().and_then(|i| rows.get(i)) else {
+            return;
+        };
+        let name = row.name.clone();
+        if self.repo_enable.contains(&name) || self.repo_disable.contains(&name) {
+            self.checkpoint();
+            self.repo_enable.remove(&name);
+            self.repo_disable.remove(&name);
+            self.message = format!("{name}: left as it is");
+            return;
+        }
+        match &row.enabled {
+            None => {
+                self.checkpoint();
+                self.repo_enable.insert(name.clone());
+                let caution = if row.official {
+                    ""
+                } else {
+                    " Its ebuilds are not reviewed by Gentoo: check who maintains it."
+                };
+                self.message = format!("{name} staged: A enables and syncs it.{caution}");
+            }
+            Some(_) if name == "gentoo" => {
+                self.message = "The Gentoo repository cannot be disabled here".into()
+            }
+            Some(e) if !e.managed => {
+                self.message = format!(
+                    "{name} was not added with eselect repository: edit /etc/portage/repos.conf to disable it"
+                )
+            }
+            Some(e) => {
+                let installed = e.installed;
+                self.checkpoint();
+                self.repo_disable.insert(name.clone());
+                self.message = if installed > 0 {
+                    format!(
+                        "{name} staged for disabling: {installed} installed packages come from it and would no longer get updates"
+                    )
+                } else {
+                    format!("{name} staged for disabling (its files stay in {})", e.location)
+                };
+            }
+        }
+    }
+
+    fn key_overlays(&mut self, key: KeyEvent) {
+        if self.repo_typing {
+            match key.code {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.repo_filter.push(c)
+                }
+                KeyCode::Backspace => {
+                    self.repo_filter.pop();
+                }
+                KeyCode::Esc => {
+                    self.repo_filter.clear();
+                    self.repo_typing = false;
+                }
+                KeyCode::Enter | KeyCode::Down | KeyCode::Tab => self.repo_typing = false,
+                _ => {}
+            }
+            self.repo_sel.select(Some(0));
+            return;
+        }
+        let count = self
+            .repo_info
+            .as_ref()
+            .map_or(0, |i| i.rows(&self.repo_filter).len());
+        let at = self.repo_sel.selected().unwrap_or(0) as i64;
+        let mut go = |d: i64| {
+            let to = (at + d).clamp(0, count.saturating_sub(1) as i64) as usize;
+            self.repo_sel.select(Some(to));
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => go(-1),
+            KeyCode::Down | KeyCode::Char('j') => go(1),
+            KeyCode::PageUp => go(-10),
+            KeyCode::PageDown => go(10),
+            KeyCode::Home | KeyCode::Char('g') => go(i64::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => go(i64::MAX / 2),
+            KeyCode::Char('/') => {
+                self.repo_typing = true;
+                self.repo_filter.clear();
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_overlay(),
+            KeyCode::Char('s') => {
+                self.start_script("emaint sync --auto\n");
+            }
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('c') => {
+                self.pending_sel = 0;
+                self.mode = Mode::Pending;
+            }
+            KeyCode::Char('A') => self.open_apply(),
+            KeyCode::Esc if !self.repo_filter.is_empty() => self.repo_filter.clear(),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('O') => self.mode = Mode::Normal,
+            _ => {}
+        }
     }
 
     fn key_versions(&mut self, key: KeyEvent) {
@@ -1814,6 +1986,14 @@ impl App {
             }
             KeyCode::Char('G') => {
                 self.open_settings();
+                return true;
+            }
+            KeyCode::Char('O') => {
+                if !self.repo_asked {
+                    self.bridge.repos();
+                    self.repo_asked = true;
+                }
+                self.mode = Mode::Overlays;
                 return true;
             }
             KeyCode::Char('S') => {

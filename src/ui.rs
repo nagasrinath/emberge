@@ -8,13 +8,13 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    bin_status, App, BinStatus, Focus, Mark, Mode, PendingItem, PreviewView, Section,
+    bin_status, missing_licenses, App, BinStatus, Focus, Mark, Mode, PendingItem, PreviewView,
+    Section, VersionMark,
 };
 use crate::history::{self, History};
 use crate::portage::PkgInfo;
 use crate::runner::Runner;
 use crate::settings::{self, Source, MAKE_CONF};
-use crate::stage::{KW_FILE, USE_FILE};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let [search, body, status] = Layout::vertical([
@@ -185,6 +185,10 @@ fn binary_line(info: &PkgInfo, status: &BinStatus) -> Option<Line<'static>> {
     let label = Span::styled("Binary     ", dim());
     let line = match status {
         BinStatus::Unused => return None,
+        BinStatus::Upstream => Line::from(vec![
+            label,
+            Span::styled("upstream binary: nothing to compile", green()),
+        ]),
         BinStatus::Prebuilt => Line::from(vec![
             label,
             Span::styled("prebuilt on the binhost", green()),
@@ -332,22 +336,48 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     );
 
     // Versions, newest first. i = installed, > = what emerge would install
+    let accepted = app.pending.licenses.get(&cp);
+    let saved_accepted = app.saved.licenses.get(&cp);
     let rows: Vec<Row> = info
         .versions
         .iter()
         .rev()
         .map(|v| {
+            let mark = app.version_mark(&cp, &info, &v.version);
+            let needs = missing_licenses(&v.masks);
+            let covered = |a: Option<&BTreeSet<String>>| {
+                !needs.is_empty() && a.is_some_and(|a| needs.iter().all(|l| a.contains(l)))
+            };
             let target = info.target.as_deref() == Some(v.version.as_str());
             let marker = format!(
                 "{}{}",
                 if v.installed { "i" } else { " " },
                 if target { ">" } else { " " }
             );
-            let status = if v.masks.is_empty() {
+            let mut status = vec![if v.masks.is_empty() {
                 Span::styled("ok", green())
             } else {
                 Span::styled(v.masks.join(", "), yellow())
+            }];
+            let note = match mark {
+                VersionMark::MaskStaged => Some(("  → mask (staged)", yellow().bold())),
+                VersionMark::UnmaskStaged => Some(("  → unmask (staged)", yellow().bold())),
+                VersionMark::ResetStaged => {
+                    Some(("  → as the repository has it (staged)", yellow()))
+                }
+                VersionMark::Masked => Some(("  by emberge", dim())),
+                VersionMark::Unmasked => Some(("  unmasked by emberge", dim())),
+                VersionMark::None => None,
             };
+            if let Some((text, style)) = note {
+                status.push(Span::styled(text, style));
+            }
+            if covered(accepted) && !covered(saved_accepted) {
+                status.push(Span::styled(
+                    "  → license accepted (staged)",
+                    yellow().bold(),
+                ));
+            }
             Row::new(vec![
                 Cell::from(marker),
                 Cell::from(v.version.clone()),
@@ -372,9 +402,14 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     )
     .block(block(
         " Versions (i installed, > would be installed) ".into(),
-        false,
-    ));
-    f.render_widget(table, vers);
+        app.focus == Focus::Versions && !stale,
+    ))
+    .row_highlight_style(if app.focus == Focus::Versions {
+        Style::new().reversed()
+    } else {
+        Style::new()
+    });
+    f.render_stateful_widget(table, vers, &mut app.versions);
 
     // USE flags
     app.areas.flags = flags;
@@ -482,7 +517,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 let after = bin_status(&info, &app.flags_on(&cp, &info, Some(&fl.name)));
                 let line = match (&status, &after) {
-                    (_, BinStatus::Unused) => None,
+                    (_, BinStatus::Unused) | (_, BinStatus::Upstream) => None,
                     (BinStatus::Prebuilt, BinStatus::Prebuilt) => Some(Line::styled(
                         "Switching it: still prebuilt (another binary build matches)",
                         green(),
@@ -533,6 +568,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         (_, Focus::Search) => (" SEARCH ", Color::Cyan),
         (_, Focus::List) => (" LIST ", Color::Green),
         (_, Focus::Flags) => (" FLAGS ", Color::Yellow),
+        (_, Focus::Versions) => (" VERSIONS ", Color::Yellow),
     };
     let (text, style) = if !app.message.is_empty() {
         (format!(" {}", app.message), yellow())
@@ -548,6 +584,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             Focus::List if pending > 0 => " + install · − remove · Enter flags · c changes · A apply · u undo · ? help",
             Focus::List => " / search · + install · − remove · Enter flags · U update system · ? help",
             Focus::Flags => " Space switch · o only this · * whole group · b match binary · Esc back · ? help",
+            Focus::Versions => " ↑↓ choose · m mask/unmask this version · M mask it and newer · L licenses · Esc back",
         };
         (hint.to_owned(), dim())
     };
@@ -647,8 +684,9 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
     let area = centered(f.area(), 90, 85);
     let plan = &view.plan;
     let mut lines = Vec::new();
-    file_diff(&mut lines, USE_FILE, &plan.use_old, &plan.use_new);
-    file_diff(&mut lines, KW_FILE, &plan.kw_old, &plan.kw_new);
+    for file in &plan.files {
+        file_diff(&mut lines, &file.path(), &file.old, &file.new);
+    }
     file_diff(
         &mut lines,
         MAKE_CONF,
@@ -700,7 +738,8 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
             if !p.entries.is_empty() {
                 let prebuilt = p.entries.iter().filter(|e| e.prebuilt()).count();
                 let compiles = p.entries.iter().filter(|e| e.compiles()).count();
-                lines.push(Line::from(vec![
+                let upstream = p.entries.iter().filter(|e| e.upstream()).count();
+                let mut counts = vec![
                     Span::styled(
                         format!("{} packages: ", p.entries.len()),
                         Style::new().bold(),
@@ -711,7 +750,12 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                         format!("{compiles} compile"),
                         if compiles > 0 { yellow().bold() } else { dim() },
                     ),
-                ]));
+                ];
+                if upstream > 0 {
+                    counts.push(Span::raw(" · "));
+                    counts.push(Span::styled(format!("{upstream} upstream binary"), green()));
+                }
+                lines.push(Line::from(counts));
                 if compiles > 0 {
                     let names: Vec<String> = p
                         .entries
@@ -758,6 +802,8 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                 for (i, e) in p.entries.iter().enumerate() {
                     let (kind, style) = if e.prebuilt() {
                         ("prebuilt", green())
+                    } else if e.upstream() {
+                        ("upstream", green())
                     } else if e.compiles() {
                         ("compiles", yellow())
                     } else if e.kind == "blocks" {
@@ -1131,6 +1177,31 @@ fn draw_pending(f: &mut Frame, app: &App) {
                         format!("stop accepting ~{}", app.arch)
                     };
                     ("testing ", cp, what)
+                }
+                PendingItem::Mask(atom) => {
+                    let what = if app.pending.mask.contains(atom) {
+                        "mask"
+                    } else {
+                        "stop masking"
+                    };
+                    ("mask    ", atom, what.to_owned())
+                }
+                PendingItem::Unmask(atom) => {
+                    let what = if app.pending.unmask.contains(atom) {
+                        "unmask"
+                    } else {
+                        "mask again, as the repository has it"
+                    };
+                    ("unmask  ", atom, what.to_owned())
+                }
+                PendingItem::License(cp) => {
+                    let what = match app.pending.licenses.get(cp) {
+                        Some(l) => {
+                            format!("accept {}", l.iter().cloned().collect::<Vec<_>>().join(" "))
+                        }
+                        None => "stop accepting its licenses".to_owned(),
+                    };
+                    ("license ", cp, what)
                 }
             };
             ListItem::new(Line::from(vec![
@@ -1653,6 +1724,8 @@ fn draw_help(f: &mut Frame) {
             "S",
             "security advisories (GLSA) that affect this system; f fixes them",
         ),
+        key("v", "go to the versions: m masks or unmasks one, M masks it and newer"),
+        key("L", "accept the licenses the package needs (package.license)"),
         key("t", "accept (or stop accepting) testing versions"),
         key("b", "set the flags to the nearest binary build"),
         key("I", "show installed packages only"),
@@ -1692,7 +1765,7 @@ fn draw_help(f: &mut Frame) {
         ),
         Line::raw(""),
         Line::styled(
-            format!("emberge writes only {USE_FILE} and {KW_FILE}."),
+            "emberge writes only its zz-emberge files in /etc/portage/package.*, and make.conf from G.".to_owned(),
             dim(),
         ),
         Line::styled("Press any key to close.", dim()),

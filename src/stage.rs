@@ -1,4 +1,4 @@
-//! Staged changes, the two config files emberge owns, and applying them.
+//! Staged changes, the config files emberge owns, and applying them.
 //!
 //! emberge only ever writes its own files. Their names start with "zz-" so
 //! Portage reads them last and they win over the other files in the directory.
@@ -10,8 +10,17 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
+/// The name of emberge's file in each package.* directory
+pub const OWN_NAME: &str = "zz-emberge";
+/// The package.* directories emberge keeps a file in
+pub const DIRS: [&str; 5] = [
+    "package.use",
+    "package.accept_keywords",
+    "package.mask",
+    "package.unmask",
+    "package.license",
+];
 pub const USE_FILE: &str = "/etc/portage/package.use/zz-emberge";
-pub const KW_FILE: &str = "/etc/portage/package.accept_keywords/zz-emberge";
 /// The same files under the project's first name: read, and replaced by the
 /// new ones at the next apply
 pub const LEGACY_FILES: [&str; 2] = [
@@ -28,29 +37,88 @@ pub fn legacy_present() -> Vec<&'static str> {
 }
 const HEADER: &str = "# Managed by emberge: changes made here are kept, comments are not.\n";
 
-/// The USE flags and testing keywords set by emberge
+/// emberge's file in a package.* directory
+pub fn own_path(dir: &str) -> String {
+    format!("/etc/portage/{dir}/{OWN_NAME}")
+}
+
+/// What emberge sets in its files
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Overrides {
     /// package -> flag -> on/off
     pub use_flags: BTreeMap<String, BTreeMap<String, bool>>,
     /// packages accepted in testing (~arch)
     pub keywords: BTreeSet<String>,
+    /// Masked atoms: "=cat/pkg-1.2" or ">=cat/pkg-1.2"
+    pub mask: BTreeSet<String>,
+    /// Unmasked atoms (versions masked by a repository or the profile)
+    pub unmask: BTreeSet<String>,
+    /// package -> licenses accepted for it
+    pub licenses: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// One of emberge's files, as it is and as it would be written
+#[derive(Debug, Clone)]
+pub struct OwnFile {
+    pub dir: &'static str,
+    pub old: String,
+    pub new: String,
+}
+
+impl OwnFile {
+    pub fn path(&self) -> String {
+        own_path(self.dir)
+    }
+}
+
+/// cat/pkg of an atom such as ">=cat/pkg-1.2" or "cat/pkg"
+pub fn atom_cp(atom: &str) -> String {
+    let bare = atom.trim_start_matches(['<', '>', '=', '~']);
+    crate::history::cp_of(bare).unwrap_or(bare).to_owned()
 }
 
 impl Overrides {
     pub fn load() -> Self {
-        let read = |path| fs::read_to_string(path).unwrap_or_default();
+        let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
         // The old files first: what the new ones say about a flag wins
         let mut use_flags = parse_use(&read(LEGACY_FILES[0]));
         for (atom, flags) in parse_use(&read(USE_FILE)) {
             use_flags.entry(atom).or_default().extend(flags);
         }
         let mut keywords = parse_keywords(&read(LEGACY_FILES[1]));
-        keywords.extend(parse_keywords(&read(KW_FILE)));
+        keywords.extend(parse_keywords(&read(&own_path("package.accept_keywords"))));
         Self {
             use_flags,
             keywords,
+            mask: parse_keywords(&read(&own_path("package.mask"))),
+            unmask: parse_keywords(&read(&own_path("package.unmask"))),
+            licenses: parse_licenses(&read(&own_path("package.license"))),
         }
+    }
+
+    /// The text of emberge's file in `dir`
+    pub fn text(&self, dir: &str, arch: &str) -> String {
+        match dir {
+            "package.use" => self.use_text(),
+            "package.accept_keywords" => self.keywords_text(arch),
+            "package.mask" => lines(self.mask.iter().cloned()),
+            "package.unmask" => lines(self.unmask.iter().cloned()),
+            "package.license" => lines(self.licenses.iter().filter(|(_, l)| !l.is_empty()).map(
+                |(cp, l)| format!("{cp} {}", l.iter().cloned().collect::<Vec<_>>().join(" ")),
+            )),
+            _ => String::from(HEADER),
+        }
+    }
+
+    /// Every file of emberge's, from `saved` to `self`
+    pub fn files(&self, saved: &Overrides, arch: &str) -> Vec<OwnFile> {
+        DIRS.iter()
+            .map(|&dir| OwnFile {
+                dir,
+                old: saved.text(dir, arch),
+                new: self.text(dir, arch),
+            })
+            .collect()
     }
 
     pub fn use_text(&self) -> String {
@@ -79,6 +147,27 @@ impl Overrides {
         }
         s
     }
+}
+
+fn lines(entries: impl Iterator<Item = String>) -> String {
+    let mut s = String::from(HEADER);
+    for e in entries {
+        s.push_str(&e);
+        s.push('\n');
+    }
+    s
+}
+
+fn parse_licenses(text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in content_lines(text) {
+        let mut tokens = line.split_whitespace();
+        let Some(atom) = tokens.next() else { continue };
+        map.entry(atom.to_owned())
+            .or_default()
+            .extend(tokens.map(str::to_owned));
+    }
+    map
 }
 
 fn content_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -119,10 +208,8 @@ fn parse_keywords(text: &str) -> BTreeSet<String> {
 /// What "apply" does: rewrite emberge's files, then run emerge
 #[derive(Debug, Clone)]
 pub struct Plan {
-    pub use_old: String,
-    pub use_new: String,
-    pub kw_old: String,
-    pub kw_new: String,
+    /// emberge's files in the package.* directories
+    pub files: Vec<OwnFile>,
     /// Installed and added to the world set
     pub install: Vec<String>,
     /// Installed packages whose USE flags changed, rebuilt with --oneshot
@@ -143,6 +230,11 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Whether any of emberge's package.* files change
+    pub fn files_change(&self) -> bool {
+        self.files.iter().any(|f| f.old != f.new)
+    }
+
     /// Whether make.conf or the profile change
     pub fn globals_change(&self) -> bool {
         self.make_conf_old != self.make_conf_new || self.profile.is_some()
@@ -215,15 +307,17 @@ pub fn work_dir() -> Result<PathBuf> {
 pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Result<String> {
     let dir = work_dir()?;
     let mut lines = vec!["set -e".to_owned()];
-    for (dest, old, new, name) in [
-        (USE_FILE, &plan.use_old, &plan.use_new, "use"),
-        (KW_FILE, &plan.kw_old, &plan.kw_new, "keywords"),
-    ] {
+    for file in &plan.files {
         // Moving from the old-name files writes the new ones in any case
-        if old == new && plan.legacy.is_empty() {
+        let migrating = !plan.legacy.is_empty()
+            && matches!(file.dir, "package.use" | "package.accept_keywords");
+        if file.old == file.new && !migrating {
             continue;
         }
-        let parent = Path::new(dest).parent().context("bad path")?;
+        let dest = file.path();
+        let new = &file.new;
+        let name = file.dir;
+        let parent = Path::new(&dest).parent().context("bad path")?;
         if parent.exists() && !parent.is_dir() {
             bail!(
                 "{} is a file. emberge needs it to be a directory: move the file to {}/main and try again",
@@ -236,7 +330,7 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
         lines.push(format!(
             "install -D -m 0644 {} {}",
             sh_quote(&staged.to_string_lossy()),
-            sh_quote(dest)
+            sh_quote(&dest)
         ));
         lines.push(format!("echo {}", sh_quote(&format!(">>> Wrote {dest}"))));
     }
@@ -350,11 +444,9 @@ mod tests {
     }
 
     fn plan() -> Plan {
+        let none = Overrides::default();
         Plan {
-            use_old: HEADER.into(),
-            use_new: HEADER.into(),
-            kw_old: HEADER.into(),
-            kw_new: HEADER.into(),
+            files: none.files(&none, "amd64"),
             install: vec!["app-editors/neovim".into()],
             rebuild: vec!["net-p2p/transmission".into()],
             remove: vec!["sys-process/htop".into()],
@@ -419,6 +511,36 @@ mod tests {
             .unwrap();
         assert!(write < remove, "the new files exist before the old ones go");
         assert!(s.contains("package.accept_keywords/zz-emberge"));
+    }
+
+    #[test]
+    fn masks_unmasks_and_licenses() {
+        let saved = Overrides::default();
+        let mut o = saved.clone();
+        o.mask.insert(">=www-client/firefox-162.0".into());
+        o.unmask.insert("=dev-python/seaborn-0.13.2".into());
+        o.licenses.insert(
+            "www-client/google-chrome".into(),
+            ["google-chrome".to_owned()].into(),
+        );
+        let files = o.files(&saved, "amd64");
+        let mask = files.iter().find(|f| f.dir == "package.mask").unwrap();
+        assert!(mask.new.ends_with(">=www-client/firefox-162.0\n"));
+        assert_eq!(parse_keywords(&mask.new), o.mask);
+        let lic = files.iter().find(|f| f.dir == "package.license").unwrap();
+        assert!(lic.new.contains("www-client/google-chrome google-chrome\n"));
+        assert_eq!(parse_licenses(&lic.new), o.licenses);
+        let mut p = plan();
+        p.files = files;
+        let s = script(&p, &[], false, false).unwrap();
+        assert!(s.contains("'/etc/portage/package.mask/zz-emberge'"));
+        assert!(s.contains("'/etc/portage/package.license/zz-emberge'"));
+        assert!(
+            !s.contains("package.use/zz-emberge"),
+            "unchanged files are not written"
+        );
+        assert_eq!(atom_cp(">=www-client/firefox-162.0"), "www-client/firefox");
+        assert_eq!(atom_cp("=dev-python/seaborn-0.13.2"), "dev-python/seaborn");
     }
 
     #[test]

@@ -57,6 +57,11 @@ match the binary, and the preview confirms that all 3 packages are prebuilt.
 - **Grouped flags:** for groups such as `l10n_*` and `python_targets_*`,
   `o` keeps only the highlighted flag on and `*` switches the whole group.
 - **Testing versions:** accept `~amd64` for a single package with `t`.
+- **Masks and licenses:** in the versions table (`v`), `m` masks a single
+  version, or unmasks one that the repository masks. `M` masks a version and
+  everything newer, to hold a package back. `L` accepts the licenses a
+  package needs. Masking the installed version shows the downgrade in the
+  preview.
 - **System settings (`G`):** the profile, global USE flags, `VIDEO_CARDS`,
   `INPUT_DEVICES`, `L10N`, `FEATURES`, testing keywords for everything, and
   the number of build jobs. A system-wide change previews a full update, so
@@ -138,6 +143,8 @@ keys.
 | `Space` | Switch the highlighted flag for this package |
 | `b` | Set the flags to the nearest binary build |
 | `t` | Accept (or stop accepting) testing versions of the package |
+| `v` | Go to the versions: `m` masks or unmasks one, `M` masks it and newer |
+| `L` | Accept the licenses the package needs |
 | `+` / `-` | Queue for installation / unqueue, or mark an installed package for removal |
 | `c` | List the pending changes (`x` drops one) |
 | `u` | Undo |
@@ -155,16 +162,20 @@ keys.
 
 emberge is careful about what it touches:
 
-- **Per-package settings** go only into its own two files, which Portage
-  reads last, so they take precedence:
+- **Per-package settings** go only into its own files, which Portage reads
+  last, so they take precedence:
 
   ```
   /etc/portage/package.use/zz-emberge
   /etc/portage/package.accept_keywords/zz-emberge
+  /etc/portage/package.mask/zz-emberge
+  /etc/portage/package.unmask/zz-emberge
+  /etc/portage/package.license/zz-emberge
   ```
 
-  `package.use` and `package.accept_keywords` must be directories, as they
-  are by default on new installs.
+  A file is written only when its contents change. Each `package.*` path must
+  be a directory, or not exist yet. Directories are the default on new
+  installs.
 
 - **System settings** edit `/etc/portage/make.conf` one variable at a time.
   The last assignment of the variable is rewritten in place, and every other
@@ -208,7 +219,7 @@ src/security.rs    security advisories (glsa-check)
 ## Roadmap
 
 - [ ] Ebuild in GURU
-- [ ] `package.mask` / `package.unmask` and `package.license` editing
+- [x] `package.mask` / `package.unmask` and `package.license` editing
 - [ ] Overlay management (`eselect repository`)
 - [ ] Per-package environment (`package.env`)
 - [ ] Configurable keys and colours

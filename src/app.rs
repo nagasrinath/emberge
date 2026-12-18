@@ -12,7 +12,7 @@ use ratatui::crossterm::event::{
     MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
-use ratatui::widgets::ListState;
+use ratatui::widgets::{ListState, TableState};
 use ratatui::DefaultTerminal;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,48 @@ pub enum Focus {
     Search,
     List,
     Flags,
+    /// The versions table: masking and unmasking single versions
+    Versions,
+}
+
+/// What emberge does to one version, staged or saved
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VersionMark {
+    None,
+    /// Masked by emberge's file
+    Masked,
+    /// Unmasked by emberge's file
+    Unmasked,
+    MaskStaged,
+    UnmaskStaged,
+    /// Going back to how the repository has it
+    ResetStaged,
+}
+
+/// Whether `atom` ("=cp-v" or ">=cp-v") covers `version`, given the
+/// versions newest first (Portage's order, reversed)
+fn covers(atom: &str, cp: &str, version: &str, newest_first: &[&str]) -> bool {
+    if let Some(v) = atom.strip_prefix(&format!(">={cp}-")) {
+        match (
+            newest_first.iter().position(|x| *x == v),
+            newest_first.iter().position(|x| *x == version),
+        ) {
+            (Some(limit), Some(at)) => at <= limit,
+            _ => false,
+        }
+    } else {
+        atom == format!("={cp}-{version}")
+    }
+}
+
+/// The licenses a version still needs accepted, from Portage's mask reason
+/// "google-chrome license(s)"
+pub fn missing_licenses(masks: &[String]) -> Vec<String> {
+    masks
+        .iter()
+        .filter_map(|m| m.strip_suffix(" license(s)"))
+        .flat_map(|l| l.split_whitespace().map(str::to_owned))
+        .collect()
 }
 
 pub enum Mode {
@@ -95,9 +137,7 @@ pub struct PreviewView {
 impl PreviewView {
     /// Whether applying would change anything (once the preview is known)
     pub fn has_work(&self) -> bool {
-        let files = self.plan.use_old != self.plan.use_new
-            || self.plan.kw_old != self.plan.kw_new
-            || self.plan.globals_change();
+        let files = self.plan.files_change() || self.plan.globals_change();
         match &self.preview {
             Some(p) => {
                 files || !p.entries.is_empty() || !p.removable.is_empty() || !p.cleanup.is_empty()
@@ -126,6 +166,8 @@ pub enum BinStatus {
     Unused,
     /// The binhost has no build of this version
     NoBuild,
+    /// A -bin package: it installs the upstream build, nothing compiles
+    Upstream,
     Prebuilt,
     /// The nearest build differs in these flags ("+gtk": on here, off in the build)
     Compiles(Vec<String>),
@@ -133,6 +175,10 @@ pub enum BinStatus {
 
 /// One staged change, as listed in the pending panel
 pub enum PendingItem {
+    Mask(String),
+    Unmask(String),
+    /// Licenses accepted for a package
+    License(String),
     Profile(String),
     /// A make.conf variable
     Setting(String),
@@ -219,6 +265,8 @@ pub struct App {
     in_flight: HashSet<String>,
     selected_at: Instant,
     pub flags: ListState,
+    /// The row selected in the versions table (newest first)
+    pub versions: TableState,
     pub saved: Overrides,
     pub pending: Overrides,
     pub queue: BTreeSet<String>,
@@ -291,6 +339,9 @@ fn contains(area: Rect, column: u16, row: u16) -> bool {
 
 /// Compares the flags that would be used with each binary build
 pub fn bin_status(info: &PkgInfo, on: &BTreeSet<String>) -> BinStatus {
+    if info.cp.ends_with("-bin") {
+        return BinStatus::Upstream;
+    }
     if !info.binhost {
         return BinStatus::Unused;
     }
@@ -343,6 +394,7 @@ impl App {
             in_flight: HashSet::new(),
             selected_at: Instant::now(),
             flags: ListState::default().with_selected(Some(0)),
+            versions: TableState::default().with_selected(Some(0)),
             pending: saved.clone(),
             saved,
             queue: BTreeSet::new(),
@@ -807,6 +859,123 @@ impl App {
     fn selection_changed(&mut self) {
         self.selected_at = Instant::now();
         self.flags.select(Some(0));
+        self.versions.select(Some(0));
+        if self.focus == Focus::Versions {
+            self.focus = Focus::List;
+        }
+    }
+
+    /// The package's versions, newest first, as the table shows them
+    fn newest_first(info: &PkgInfo) -> Vec<&str> {
+        info.versions
+            .iter()
+            .rev()
+            .map(|v| v.version.as_str())
+            .collect()
+    }
+
+    /// What emberge does to a version of `cp`
+    pub fn version_mark(&self, cp: &str, info: &PkgInfo, version: &str) -> VersionMark {
+        let order = Self::newest_first(info);
+        let any = |set: &BTreeSet<String>| set.iter().any(|a| covers(a, cp, version, &order));
+        let (masked, was_masked) = (any(&self.pending.mask), any(&self.saved.mask));
+        let (unmasked, was_unmasked) = (any(&self.pending.unmask), any(&self.saved.unmask));
+        match (masked, was_masked, unmasked, was_unmasked) {
+            (true, false, _, _) => VersionMark::MaskStaged,
+            (_, _, true, false) => VersionMark::UnmaskStaged,
+            (false, true, _, _) | (_, _, false, true) => VersionMark::ResetStaged,
+            (true, true, _, _) => VersionMark::Masked,
+            (_, _, true, true) => VersionMark::Unmasked,
+            _ => VersionMark::None,
+        }
+    }
+
+    /// m: masks the highlighted version, or unmasks it if the repository
+    /// masks it; on one emberge masks or unmasks, undoes that.
+    /// M (`and_newer`): masks it and every newer version.
+    fn toggle_version_mask(&mut self, and_newer: bool) {
+        let Some(cp) = self.current_cp().map(str::to_owned) else {
+            return;
+        };
+        let Some(info) = self.cache.get(&cp) else {
+            return;
+        };
+        let order: Vec<String> = Self::newest_first(info)
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let Some(at) = self.versions.selected().filter(|&i| i < order.len()) else {
+            return;
+        };
+        let version = order[at].clone();
+        let masked_by_repo = info
+            .versions
+            .iter()
+            .rev()
+            .nth(at)
+            .is_some_and(|v| v.masks.iter().any(|m| m == "package.mask"));
+        let exact = format!("={cp}-{version}");
+        let newer = format!(">={cp}-{version}");
+        self.checkpoint();
+        if and_newer {
+            if self.pending.mask.remove(&newer) {
+                self.message = format!("{cp}: versions from {version} up no longer masked");
+            } else {
+                self.pending.mask.insert(newer);
+                self.message = format!(
+                    "{cp}: {version} and newer masked, so emerge stays below {version} (A previews it)"
+                );
+            }
+            return;
+        }
+        if self.pending.mask.remove(&exact) {
+            self.message = format!("{cp}-{version} no longer masked");
+        } else if self.pending.unmask.remove(&exact) {
+            self.message = format!("{cp}-{version}: back to masked, as the repository has it");
+        } else if masked_by_repo
+            && !self.saved.mask.iter().any(|a| {
+                covers(
+                    a,
+                    &cp,
+                    &version,
+                    &order.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+        {
+            self.pending.unmask.insert(exact);
+            self.message = format!(
+                "{cp}-{version} unmasked: it is masked for a reason, read why in the repository's package.mask"
+            );
+        } else {
+            self.pending.mask.insert(exact);
+            self.message = format!("{cp}-{version} masked: emerge will not install it");
+        }
+    }
+
+    /// L: accepts the licenses the package's versions need, or stops accepting them
+    fn toggle_licenses(&mut self, cp: &str) {
+        if self.pending.licenses.contains_key(cp) {
+            self.checkpoint();
+            self.pending.licenses.remove(cp);
+            self.message = format!("{cp}: its licenses are no longer accepted by emberge");
+            return;
+        }
+        let Some(info) = self.cache.get(cp) else {
+            return;
+        };
+        let needed: BTreeSet<String> = info
+            .versions
+            .iter()
+            .flat_map(|v| missing_licenses(&v.masks))
+            .collect();
+        if needed.is_empty() {
+            self.message = format!("{cp}: every version's license is already accepted");
+            return;
+        }
+        self.checkpoint();
+        let list = needed.iter().cloned().collect::<Vec<_>>().join(" ");
+        self.pending.licenses.insert(cp.to_owned(), needed);
+        self.message = format!("{cp}: accepting the {list} license (read it before installing)");
     }
 
     fn move_by(&mut self, delta: isize) {
@@ -897,6 +1066,11 @@ impl App {
                         if now { "off" } else { "on" }
                     )
                 }
+                BinStatus::Upstream => format!(
+                    "{} {}: an upstream binary, nothing compiles",
+                    flag.name,
+                    if now { "off" } else { "on" }
+                ),
                 BinStatus::Unused => String::new(),
             };
         }
@@ -1014,6 +1188,32 @@ impl App {
 
     pub fn pending_items(&self) -> Vec<PendingItem> {
         let mut items = Vec::new();
+        items.extend(
+            self.pending
+                .mask
+                .symmetric_difference(&self.saved.mask)
+                .cloned()
+                .map(PendingItem::Mask),
+        );
+        items.extend(
+            self.pending
+                .unmask
+                .symmetric_difference(&self.saved.unmask)
+                .cloned()
+                .map(PendingItem::Unmask),
+        );
+        let lic: BTreeSet<&String> = self
+            .pending
+            .licenses
+            .keys()
+            .chain(self.saved.licenses.keys())
+            .collect();
+        items.extend(
+            lic.into_iter()
+                .filter(|cp| self.pending.licenses.get(*cp) != self.saved.licenses.get(*cp))
+                .cloned()
+                .map(PendingItem::License),
+        );
         if let Some(p) = &self.profile_new {
             items.push(PendingItem::Profile(p.clone()));
         }
@@ -1088,6 +1288,28 @@ impl App {
                     self.pending.keywords.remove(cp);
                 }
             }
+            PendingItem::Mask(atom) => {
+                if self.saved.mask.contains(atom) {
+                    self.pending.mask.insert(atom.clone());
+                } else {
+                    self.pending.mask.remove(atom);
+                }
+            }
+            PendingItem::Unmask(atom) => {
+                if self.saved.unmask.contains(atom) {
+                    self.pending.unmask.insert(atom.clone());
+                } else {
+                    self.pending.unmask.remove(atom);
+                }
+            }
+            PendingItem::License(cp) => match self.saved.licenses.get(cp) {
+                Some(l) => {
+                    self.pending.licenses.insert(cp.clone(), l.clone());
+                }
+                None => {
+                    self.pending.licenses.remove(cp);
+                }
+            },
         }
     }
 
@@ -1116,20 +1338,21 @@ impl App {
     }
 
     fn build_plan(&self) -> Plan {
-        let rebuild = self
+        // Installed packages whose flags, masks or licenses change: emerging
+        // them again rebuilds, upgrades or downgrades them to match
+        let rebuild: BTreeSet<String> = self
             .pending_items()
             .into_iter()
             .filter_map(|i| match i {
-                PendingItem::Use(cp) => Some(cp),
+                PendingItem::Use(cp) | PendingItem::License(cp) => Some(cp),
+                PendingItem::Mask(atom) | PendingItem::Unmask(atom) => Some(stage::atom_cp(&atom)),
                 _ => None,
             })
             .filter(|cp| !self.queue.contains(cp) && self.is_installed(cp))
             .collect();
+        let rebuild = rebuild.into_iter().collect();
         Plan {
-            use_old: self.saved.use_text(),
-            use_new: self.pending.use_text(),
-            kw_old: self.saved.keywords_text(&self.arch),
-            kw_new: self.pending.keywords_text(&self.arch),
+            files: self.pending.files(&self.saved, &self.arch),
             install: self.queue.iter().cloned().collect(),
             rebuild,
             remove: self.remove.iter().cloned().collect(),
@@ -1465,8 +1688,35 @@ impl App {
                     self.key_flags(key);
                 }
             }
+            Focus::Versions => {
+                if !self.key_common(key) {
+                    self.key_versions(key);
+                }
+            }
         }
         Ok(())
+    }
+
+    fn key_versions(&mut self, key: KeyEvent) {
+        let count = self
+            .current_cp()
+            .and_then(|cp| self.cache.get(cp))
+            .map_or(0, |i| i.versions.len());
+        let at = self.versions.selected().unwrap_or(0);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.versions.select(Some(at.saturating_sub(1))),
+            KeyCode::Down | KeyCode::Char('j') => self
+                .versions
+                .select(Some((at + 1).min(count.saturating_sub(1)))),
+            KeyCode::Char('m') => self.toggle_version_mask(false),
+            KeyCode::Char('M') => self.toggle_version_mask(true),
+            KeyCode::Esc
+            | KeyCode::Tab
+            | KeyCode::Left
+            | KeyCode::Char('h')
+            | KeyCode::Char('v') => self.focus = Focus::List,
+            _ => {}
+        }
     }
 
     fn enter_flags(&mut self) {
@@ -1624,6 +1874,15 @@ impl App {
                 }
             }
 
+            KeyCode::Char('v') => {
+                let has = self.cache.get(&cp).is_some_and(|i| !i.versions.is_empty());
+                if has {
+                    self.focus = Focus::Versions;
+                } else {
+                    self.message = "No versions to show (or still loading)".into();
+                }
+            }
+            KeyCode::Char('L') => self.toggle_licenses(&cp),
             KeyCode::Char('t') => {
                 self.checkpoint();
                 if self.pending.keywords.remove(&cp) {
@@ -1805,6 +2064,33 @@ mod tests {
         let s = |cp| score(cp, cp, "transmission");
         assert!(s("net-p2p/transmission") < s("acct-group/transmission"));
         assert!(s("acct-user/transmission") < s("net-p2p/transmission-remote-gtk"));
+    }
+
+    #[test]
+    fn mask_atoms_cover_versions() {
+        let order = ["162.0.1", "162.0", "161.0", "153.9.0"];
+        let cp = "www-client/firefox";
+        assert!(covers("=www-client/firefox-162.0", cp, "162.0", &order));
+        assert!(!covers("=www-client/firefox-162.0", cp, "162.0.1", &order));
+        assert!(covers(">=www-client/firefox-162.0", cp, "162.0.1", &order));
+        assert!(covers(">=www-client/firefox-162.0", cp, "162.0", &order));
+        assert!(!covers(">=www-client/firefox-162.0", cp, "161.0", &order));
+        assert!(!covers(
+            ">=www-client/firefox-bin-162.0",
+            cp,
+            "162.0",
+            &order
+        ));
+    }
+
+    #[test]
+    fn reads_missing_licenses() {
+        let masks = vec![
+            "~amd64 keyword".to_owned(),
+            "google-chrome Foo-EULA license(s)".to_owned(),
+        ];
+        assert_eq!(missing_licenses(&masks), vec!["google-chrome", "Foo-EULA"]);
+        assert!(missing_licenses(&["package.mask".to_owned()]).is_empty());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 
 use crate::stage::{self, Plan};
 
-const OWN_FILE: &str = "zz-emberge";
+const OWN_FILE: &str = stage::OWN_NAME;
 /// The project's first name: its files are replaced by the staged ones
 const LEGACY_FILE: &str = "zz-gentoo-tui";
 
@@ -43,10 +43,11 @@ impl Entry {
             "new slot"
         } else if l.contains('N') {
             "new"
+        } else if l.contains('D') {
+            // emerge marks a downgrade "UD"
+            "downgrade"
         } else if l.contains('U') {
             "upgrade"
-        } else if l.contains('D') {
-            "downgrade"
         } else if l.contains('R') || l.contains('r') {
             "reinstall"
         } else {
@@ -83,8 +84,14 @@ impl Entry {
         self.details.contains('*') || self.details.contains('%')
     }
 
-    pub fn compiles(&self) -> bool {
+    /// A -bin package: its ebuild installs the upstream build, nothing compiles
+    pub fn upstream(&self) -> bool {
         self.kind == "ebuild"
+            && crate::history::cp_of(&self.package).is_some_and(|cp| cp.ends_with("-bin"))
+    }
+
+    pub fn compiles(&self) -> bool {
+        self.kind == "ebuild" && !self.upstream()
     }
 
     pub fn prebuilt(&self) -> bool {
@@ -275,9 +282,7 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
         let name = entry.file_name();
         let path = entry.path();
         match name.to_str() {
-            Some("package.use") | Some("package.accept_keywords") => {
-                link_entries(&path, &portage.join(&name))?
-            }
+            Some(dir) if stage::DIRS.contains(&dir) => link_entries(&path, &portage.join(&name))?,
             // A relative link would point nowhere from the copy
             Some("make.profile") => {
                 let current = fs::canonicalize(&path)?;
@@ -301,12 +306,9 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
             _ => symlink(&path, portage.join(&name))?,
         }
     }
-    for (dir, text) in [
-        ("package.use", &plan.use_new),
-        ("package.accept_keywords", &plan.kw_new),
-    ] {
-        fs::create_dir_all(portage.join(dir))?;
-        fs::write(portage.join(dir).join(OWN_FILE), text)?;
+    for file in &plan.files {
+        fs::create_dir_all(portage.join(file.dir))?;
+        fs::write(portage.join(file.dir).join(OWN_FILE), &file.new)?;
     }
     Ok(root)
 }
@@ -439,6 +441,15 @@ Total: 4 packages (3 new, 1 reinstall, 2 binaries), Size of downloads: 13,732 Ki
 
 NOTE: The --binpkg-respect-use=n option will prevent emerge
 ";
+
+    #[test]
+    fn downgrades_and_upstream_binaries() {
+        let out = "[ebuild     UD ] www-client/firefox-bin-162.0:rapid::gentoo [162.0.1:rapid::gentoo] USE=\"wayland\" 90,402 KiB\n";
+        let (entries, _, _) = parse(out);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action(), "downgrade");
+        assert!(entries[0].upstream() && !entries[0].compiles());
+    }
 
     #[test]
     fn parses_full_cleanup() {

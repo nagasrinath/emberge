@@ -4,6 +4,7 @@
 //! configuration: /etc/portage is linked entry by entry, and emberge's two
 //! files are replaced by the staged versions. Nothing on the system changes.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -33,6 +34,16 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// (cat/pkg-1.0, repository) when it is compiled from an ebuild of an
+    /// overlay, which Gentoo's developers have not reviewed
+    pub fn overlay_build(&self) -> Option<(&str, &str)> {
+        if self.kind != "ebuild" {
+            return None;
+        }
+        let (cpv, repo) = self.package.split_once("::")?;
+        (repo != "gentoo").then_some((cpv, repo))
+    }
+
     pub fn action(&self) -> &'static str {
         let l = &self.letters;
         if self.kind == "blocks" {
@@ -118,6 +129,127 @@ pub struct Preview {
     pub times: Vec<Option<std::time::Duration>>,
     /// Why there are no estimates, if there are none
     pub history_note: Option<String>,
+    /// Changes emerge says it needs (autounmask), which a key can stage
+    pub suggestions: Vec<Suggestion>,
+}
+
+/// A change emerge asks for before it can go on
+#[derive(Debug, Clone, PartialEq)]
+pub enum Suggestion {
+    /// Atom, then flags such as "postproc" or "-wayland"
+    Use(String, Vec<String>),
+    /// Accept testing keywords for an atom
+    Keyword(String),
+    /// Accept licenses for an atom
+    License(String, Vec<String>),
+    /// Unmask an atom
+    Unmask(String),
+}
+
+impl Suggestion {
+    pub fn describe(&self) -> String {
+        match self {
+            Suggestion::Use(atom, flags) => format!("USE  {atom}  {}", flags.join(" ")),
+            Suggestion::Keyword(atom) => format!("accept testing  {atom}"),
+            Suggestion::License(atom, l) => format!("accept license  {atom}  {}", l.join(" ")),
+            Suggestion::Unmask(atom) => format!("unmask  {atom}"),
+        }
+    }
+}
+
+/// Reads emerge's "The following USE changes are necessary to proceed:"
+/// blocks (and the keyword, license and mask ones)
+pub fn parse_suggestions(output: &str) -> Vec<Suggestion> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Use,
+        Keyword,
+        License,
+        Mask,
+    }
+    let mut out = Vec::new();
+    let mut kind = None;
+    // "- www-client/google-chrome-159.0::gentoo (masked by: google-chrome
+    // license(s))": the newest masked version of what was asked for comes
+    // first; what it needs to be installable
+    let mut masked_seen = BTreeSet::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("- ") {
+            if let Some((cpv, reason)) = rest.split_once(" (masked by: ") {
+                let cpv = cpv.split("::").next().unwrap_or(cpv);
+                let reason = reason.strip_suffix(')').unwrap_or(reason);
+                let cp = crate::history::cp_of(cpv).unwrap_or(cpv).to_owned();
+                if masked_seen.insert(cp) {
+                    let atom = format!("={cpv}");
+                    for why in reason.split(", ") {
+                        let s = if let Some(l) = why.strip_suffix(" license(s)") {
+                            Suggestion::License(
+                                atom.clone(),
+                                l.split_whitespace()
+                                    .filter(|w| !matches!(*w, "||" | "(" | ")"))
+                                    .map(str::to_owned)
+                                    .collect(),
+                            )
+                        } else if why.ends_with(" keyword") {
+                            Suggestion::Keyword(atom.clone())
+                        } else if why == "package.mask" {
+                            Suggestion::Unmask(atom.clone())
+                        } else {
+                            // missing keyword, EAPI, ...: nothing to stage
+                            continue;
+                        };
+                        if !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if t.starts_with("The following ") && t.ends_with("necessary to proceed:") {
+            kind = if t.contains(" USE ") {
+                Some(Kind::Use)
+            } else if t.contains("keyword") {
+                Some(Kind::Keyword)
+            } else if t.contains("license") {
+                Some(Kind::License)
+            } else if t.contains("mask") {
+                Some(Kind::Mask)
+            } else {
+                None
+            };
+            continue;
+        }
+        let Some(k) = kind else { continue };
+        if t.is_empty() {
+            // Blocks end at a blank line after their entries
+            if out.last().is_some() {
+                kind = None;
+            }
+            continue;
+        }
+        if t.starts_with('(') || t.starts_with('#') {
+            continue;
+        }
+        let mut words = t.split_whitespace();
+        let Some(atom) = words.next() else { continue };
+        if !atom.contains('/') {
+            kind = None;
+            continue;
+        }
+        let rest: Vec<String> = words.map(str::to_owned).collect();
+        let s = match k {
+            Kind::Use => Suggestion::Use(atom.to_owned(), rest),
+            Kind::Keyword => Suggestion::Keyword(atom.to_owned()),
+            Kind::License => Suggestion::License(atom.to_owned(), rest),
+            Kind::Mask => Suggestion::Unmask(atom.to_owned()),
+        };
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 impl Preview {
@@ -197,7 +329,7 @@ pub fn parse(output: &str) -> (Vec<Entry>, String, Vec<String>) {
             in_note = true;
         } else if trimmed.is_empty() {
             // A note's details follow it after a blank line, indented
-        } else if in_note && line.starts_with(char::is_whitespace) {
+        } else if in_note && (line.starts_with(char::is_whitespace) || trimmed.starts_with("- ")) {
             notes.push(format!("  {trimmed}"));
         } else {
             in_note = false;
@@ -282,7 +414,9 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
         let name = entry.file_name();
         let path = entry.path();
         match name.to_str() {
-            Some(dir) if stage::DIRS.contains(&dir) => link_entries(&path, &portage.join(&name))?,
+            Some(dir) if stage::DIRS.contains(&dir) || dir == "env" => {
+                link_entries(&path, &portage.join(&name))?
+            }
             // A relative link would point nowhere from the copy
             Some("make.profile") => {
                 let current = fs::canonicalize(&path)?;
@@ -308,7 +442,13 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
     }
     for file in &plan.files {
         fs::create_dir_all(portage.join(file.dir))?;
-        fs::write(portage.join(file.dir).join(OWN_FILE), &file.new)?;
+        let target = portage.join(file.dir).join(&file.name);
+        // A link to the real file may be there: replace the link, never
+        // write through it
+        if target.symlink_metadata().is_ok() {
+            fs::remove_file(&target)?;
+        }
+        fs::write(&target, &file.new)?;
     }
     Ok(root)
 }
@@ -353,6 +493,7 @@ pub fn run(plan: &Plan) -> Preview {
             Err(e) => return fail(format!("Could not run emerge: {e}")),
         };
         let (entries, summary, mut notes) = parse(&text);
+        preview.suggestions = parse_suggestions(&text);
         if !ok && notes.is_empty() {
             // Show the end of what emerge said, whatever its form
             let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -441,6 +582,101 @@ Total: 4 packages (3 new, 1 reinstall, 2 binaries), Size of downloads: 13,732 Ki
 
 NOTE: The --binpkg-respect-use=n option will prevent emerge
 ";
+
+    #[test]
+    fn reads_what_emerge_needs() {
+        let out = "\
+The following USE changes are necessary to proceed:
+ (see \"package.use\" in the portage(5) man page for more details)
+# required by media-video/ffmpeg-8.1:0/60::gentoo
+# required by @world (argument)
+>=media-libs/libvpx-1.15.0 postproc -foo
+
+The following keyword changes are necessary to proceed:
+ (see \"package.accept_keywords\" in the portage(5) man page for more details)
+# required by www-client/x (argument)
+=dev-libs/y-2.0 ~amd64
+
+The following license changes are necessary to proceed:
+ (see \"package.license\" in the portage(5) man page for more details)
+# required by www-client/google-chrome (argument)
+>=www-client/google-chrome-159.0 google-chrome
+
+The following mask changes are necessary to proceed:
+ (see \"package.unmask\" in the portage(5) man page for more details)
+# required by z (argument)
+# /var/db/repos/gentoo/profiles/package.mask:
+=dev-python/seaborn-0.13.2
+
+Use --autounmask-write to write changes to config files.
+";
+        let s = parse_suggestions(out);
+        assert_eq!(
+            s,
+            [
+                Suggestion::Use(
+                    ">=media-libs/libvpx-1.15.0".into(),
+                    vec!["postproc".into(), "-foo".into()]
+                ),
+                Suggestion::Keyword("=dev-libs/y-2.0".into()),
+                Suggestion::License(
+                    ">=www-client/google-chrome-159.0".into(),
+                    vec!["google-chrome".into()]
+                ),
+                Suggestion::Unmask("=dev-python/seaborn-0.13.2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn overlay_builds_are_flagged() {
+        let entry = |kind: &str, package: &str| Entry {
+            kind: kind.into(),
+            letters: "N".into(),
+            package: package.into(),
+            replaces: None,
+            details: String::new(),
+            size: String::new(),
+        };
+        assert_eq!(
+            entry("ebuild", "app-portage/foo-1::guru").overlay_build(),
+            Some(("app-portage/foo-1", "guru"))
+        );
+        assert_eq!(
+            entry("ebuild", "app-misc/bar-2::gentoo").overlay_build(),
+            None
+        );
+        assert_eq!(
+            entry("binary", "app-misc/baz-3::guru").overlay_build(),
+            None
+        );
+    }
+
+    #[test]
+    fn masked_targets_suggest_their_fix() {
+        let out = "\
+!!! All ebuilds that could satisfy \"www-client/google-chrome\" have been masked.
+!!! One of the following masked packages is required to complete your request:
+- www-client/google-chrome-159.0.8154.58::gentoo (masked by: google-chrome license(s))
+A copy of the 'google-chrome' license is located at '/var/db/repos/gentoo/licenses/google-chrome'.
+
+- www-client/google-chrome-158.0.8127.107::gentoo (masked by: google-chrome license(s))
+- dev-python/seaborn-0.13.2::gentoo (masked by: package.mask, ~amd64 keyword)
+";
+        assert_eq!(
+            parse_suggestions(out),
+            [
+                Suggestion::License(
+                    "=www-client/google-chrome-159.0.8154.58".into(),
+                    vec!["google-chrome".into()]
+                ),
+                Suggestion::Unmask("=dev-python/seaborn-0.13.2".into()),
+                Suggestion::Keyword("=dev-python/seaborn-0.13.2".into()),
+            ]
+        );
+        let (_, _, notes) = parse(out);
+        assert!(notes.iter().any(|n| n.contains("masked by: google-chrome")));
+    }
 
     #[test]
     fn downgrades_and_upstream_binaries() {

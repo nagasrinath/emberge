@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>hi@srin.cc</email>
+		<name>nagasrinath</name>
+	</maintainer>
+	<longdescription>
+		emberge is a terminal interface for Portage. It searches packages,
+		shows whether each comes prebuilt from the binary package host or
+		compiles (and which USE flags decide it), stages USE, keyword, mask,
+		license, build and system settings in its own zz-emberge files, and
+		previews what emerge would do before anything is written.
+	</longdescription>
+	<upstream>
+		<remote-id type="github">nagasrinath/emberge</remote-id>
+		<bugs-to>https://github.com/nagasrinath/emberge/issues</bugs-to>
+	</upstream>
+</pkgmetadata>

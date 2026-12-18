@@ -8,17 +8,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::crossterm::{execute, queue};
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{ListState, TableState};
 use ratatui::DefaultTerminal;
 use serde::{Deserialize, Serialize};
 
 use crate::history::History;
+use crate::keys::{self, Ctx, Keymap};
 use crate::news::{self, NewsItem};
-use crate::portage::{Bridge, Flag, PkgEntry, PkgInfo, Response};
+use crate::portage::{Bridge, EbuildText, Flag, PkgEntry, PkgInfo, Response, WhyAnswer};
 use crate::preflight::{self, Preview};
 use crate::repos::RepoInfo;
 use crate::runner::Runner;
@@ -30,6 +33,11 @@ use crate::ui;
 /// Details are asked for once the selection rests this long, not for every
 /// package scrolled past
 const INFO_DELAY: Duration = Duration::from_millis(100);
+/// How often counting clocks move on screen
+const LIVE_REDRAW: Duration = Duration::from_millis(500);
+/// Waiting for input while a worker may answer, and while nothing happens
+const BUSY_POLL: Duration = Duration::from_millis(30);
+const IDLE_POLL: Duration = Duration::from_millis(500);
 const UNDO_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +102,135 @@ pub enum Mode {
     Settings,
     Overlays,
     Help,
+    /// Every action by name, to run one
+    Palette(PaletteView),
+    /// The commands emberge ran as root and the files it wrote
+    Log,
+    /// What needs an installed package
+    Why(Box<WhyView>),
+    /// A version's ebuild
+    Ebuild(Box<EbuildView>),
+    /// A package's build settings (package.env)
+    Env(EnvView),
+    /// The keys of a context, after the leader (Space): the next key runs
+    WhichKey(Ctx),
+    /// The first start: a few choices, saved in the config file
+    Welcome(WelcomeView),
+    /// The backups of the files emberge replaced
+    Backups(BackupsView),
+}
+
+pub struct BackupsView {
+    pub list: Vec<stage::Backup>,
+    pub sel: usize,
+    /// Showing what restoring the selected one runs, before it does
+    pub confirm: bool,
+}
+
+/// The choices of the first start: (setting, values, what it does)
+pub const WELCOME: &[(&str, &[&str], &str)] = &[
+    (
+        "theme",
+        &["auto", "dark", "light", "mono"],
+        "colours: auto follows the terminal's background; mono has none",
+    ),
+    (
+        "mouse",
+        &["true", "false"],
+        "click and scroll in emberge (off: the terminal selects text as usual)",
+    ),
+    (
+        "marks",
+        &["auto", "unicode", "ascii"],
+        "symbols: ascii for fonts and consoles without them",
+    ),
+    (
+        "notify",
+        &["true", "false"],
+        "a bell and a desktop notification when emerge ends",
+    ),
+    (
+        "screen_reader",
+        &["false", "true"],
+        "keep the terminal cursor on the selected row, for screen readers",
+    ),
+    (
+        "keys",
+        &["vim", "emacs"],
+        "j k g G move (vim), or also Ctrl-P/N, Ctrl-V, Alt-V (emacs)",
+    ),
+];
+
+#[derive(Default)]
+pub struct WelcomeView {
+    pub sel: usize,
+    /// The value chosen for each setting (index in its values)
+    pub choice: [usize; 6],
+}
+
+pub struct EnvView {
+    pub cp: String,
+    pub sel: usize,
+}
+
+pub struct EbuildView {
+    pub cpv: String,
+    pub answer: Option<Result<EbuildText, String>>,
+    /// Show the changes from the installed ebuild (else the whole text)
+    pub diff: bool,
+    pub scroll: u16,
+    /// The screen it was opened from, to go back to (the preview)
+    pub back: Option<Box<Mode>>,
+}
+
+#[derive(Default)]
+pub struct PaletteView {
+    pub query: String,
+    pub cursor: usize,
+    pub sel: usize,
+    /// The keys' context the palette was opened from
+    pub ctx: Option<Ctx>,
+}
+
+pub struct WhyView {
+    pub cp: String,
+    pub answer: Option<Result<WhyAnswer, String>>,
+    pub scroll: u16,
+}
+
+/// Which packages the list shows
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    All,
+    Installed,
+    /// In the world file: installed on purpose
+    World,
+    /// Queued, marked for removal or changed
+    Changed,
+    /// In an overlay
+    Overlay,
+}
+
+impl Scope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::All => "all",
+            Scope::Installed => "installed",
+            Scope::World => "world",
+            Scope::Changed => "changed",
+            Scope::Overlay => "in overlays",
+        }
+    }
+}
+
+/// One line of the command log
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub when: String,
+    pub what: String,
+    /// The shell commands, or the result
+    pub detail: String,
 }
 
 /// The parts of the settings screen
@@ -128,12 +265,21 @@ const MANAGED: [&str; 7] = [
     "MAKEOPTS",
 ];
 
+/// The preview's tabs
+pub const PREVIEW_TABS: [&str; 4] = ["Overview", "Packages", "Risks", "Commands"];
+
 pub struct PreviewView {
+    /// Unread news items when the preview opened: read them before applying
+    pub unread_news: usize,
     pub plan: Plan,
     pub preview: Option<Preview>,
     rx: Option<Receiver<Preview>>,
     pub started: Instant,
     pub scroll: u16,
+    /// Which of PREVIEW_TABS shows
+    pub tab: u8,
+    /// The overlay ebuild e shows next
+    pub next_review: usize,
 }
 
 impl PreviewView {
@@ -186,6 +332,8 @@ pub enum PendingItem {
     Unmask(String),
     /// Licenses accepted for a package
     License(String),
+    /// Build settings of a package (package.env)
+    Env(String),
     Profile(String),
     /// A make.conf variable
     Setting(String),
@@ -259,7 +407,32 @@ pub struct App {
     /// Indexes into `packages` matching the search, best match first
     pub filtered: Vec<usize>,
     pub query: String,
-    pub installed_only: bool,
+    /// The emerge pane shows each job and its build log
+    pub jobs_view: bool,
+    /// Where the cursor is in the query, in characters
+    pub query_cursor: usize,
+    pub scope: Scope,
+    /// The world file's entries (for the world scope)
+    world: BTreeSet<String>,
+    /// The keys in effect (defaults and the config file's)
+    pub keys: Keymap,
+    pub mouse: bool,
+    pub notify: bool,
+    pub screen_reader: bool,
+    pub log: Vec<LogEntry>,
+    pub log_scroll: u16,
+    /// Undone snapshots, for redo
+    future: Vec<Snapshot>,
+    pub help_filter: String,
+    pub help_scroll: u16,
+    /// Show only unread news
+    pub news_unread_only: bool,
+    /// The emerge pane fills the screen
+    pub zoomed: bool,
+    /// Bytes for the terminal, written after the next frame (OSC 52 copy)
+    pub osc: Option<String>,
+    /// The emerge pane, hidden while the user browses
+    pub background: Option<Box<Runner>>,
     pub selected: usize,
     /// First row shown in the package list, and how many fit (set when drawing)
     pub offset: usize,
@@ -291,6 +464,9 @@ pub struct App {
     /// None while glsa-check runs
     pub advisories: Option<Result<Vec<Advisory>, String>>,
     advisories_rx: Option<Receiver<Result<Vec<Advisory>, String>>>,
+    /// The advisories shown come from the last check, made then (while a
+    /// new one runs, or when it failed)
+    pub advisories_from: Option<String>,
     pub sec_sel: usize,
     pub sec_scroll: u16,
     /// Past compile times, read when something is applied
@@ -328,6 +504,54 @@ pub struct App {
 /// Within each, the acct-group/acct-user packages (service accounts, never
 /// what anyone searches for) come after the rest. `haystack` is the
 /// lower-case "category/name description".
+/// A search: words to find, plus "cat:" (category contains) and "!word"
+/// (leave out what has it)
+#[derive(Debug, Default, PartialEq)]
+pub struct Filter {
+    pub words: String,
+    pub category: Vec<String>,
+    pub without: Vec<String>,
+    /// ::repo: only packages in that overlay ("::gentoo": in no overlay)
+    pub repo: Option<String>,
+    /// desc:word: the word in the name or description, not just the name
+    pub desc: Vec<String>,
+}
+
+impl Filter {
+    pub fn parse(query: &str) -> Self {
+        let mut f = Filter::default();
+        let mut words = Vec::new();
+        for token in query.to_lowercase().split_whitespace() {
+            if let Some(cat) = token.strip_prefix("cat:").filter(|c| !c.is_empty()) {
+                f.category.push(cat.to_owned());
+            } else if let Some(repo) = token.strip_prefix("::").filter(|r| !r.is_empty()) {
+                f.repo = Some(repo.to_owned());
+            } else if let Some(word) = token.strip_prefix("desc:").filter(|w| !w.is_empty()) {
+                f.desc.push(word.to_owned());
+            } else if let Some(word) = token.strip_prefix('!').filter(|w| !w.is_empty()) {
+                f.without.push(word.to_owned());
+            } else if !matches!(token, "cat:" | "!" | "::" | "desc:") {
+                words.push(token.to_owned());
+            }
+        }
+        f.words = words.join(" ");
+        f
+    }
+
+    fn keeps(&self, p: &PkgEntry, haystack: &str) -> bool {
+        let category = p.cp.split_once('/').map_or("", |(c, _)| c);
+        let repo_ok = match self.repo.as_deref() {
+            None => true,
+            Some("gentoo") => p.repos.is_empty(),
+            Some(r) => p.repos.iter().any(|x| x == r),
+        };
+        repo_ok
+            && self.category.iter().all(|c| category.contains(c.as_str()))
+            && self.desc.iter().all(|w| haystack.contains(w.as_str()))
+            && !self.without.iter().any(|w| haystack.contains(w.as_str()))
+    }
+}
+
 fn score(cp: &str, haystack: &str, query: &str) -> Option<u8> {
     if query.is_empty() {
         return Some(0);
@@ -399,7 +623,23 @@ impl App {
             haystack: Vec::new(),
             filtered: Vec::new(),
             query: String::new(),
-            installed_only: false,
+            query_cursor: 0,
+            jobs_view: false,
+            scope: Scope::All,
+            world: read_world(),
+            keys: Keymap::default(),
+            mouse: true,
+            notify: true,
+            screen_reader: false,
+            log: Vec::new(),
+            log_scroll: 0,
+            future: Vec::new(),
+            help_filter: String::new(),
+            help_scroll: 0,
+            news_unread_only: false,
+            zoomed: false,
+            osc: None,
+            background: None,
             selected: 0,
             offset: 0,
             page: 10,
@@ -425,6 +665,7 @@ impl App {
             news_scroll: 0,
             advisories: None,
             advisories_rx: None,
+            advisories_from: None,
             sec_sel: 0,
             sec_scroll: 0,
             build_times: None,
@@ -462,6 +703,20 @@ impl App {
         app.check_security();
         app.make_conf_saved = std::fs::read_to_string(settings::MAKE_CONF).unwrap_or_default();
         app.make_conf = app.make_conf_saved.clone();
+        // First run: where the keys are
+        let seen = crate::config::state_dir().join("seen");
+        if !seen.exists() {
+            app.message =
+                "Welcome: type to search · ? lists every key · : finds any command".into();
+            if !crate::config::path().exists() {
+                app.mode = Mode::Welcome(WelcomeView::default());
+            }
+            if std::fs::create_dir_all(crate::config::state_dir()).is_ok() {
+                let _ = std::fs::write(&seen, "");
+            }
+        } else if app.message.is_empty() {
+            app.message = tip_of_the_day().into();
+        }
         if !stage::legacy_present().is_empty() {
             app.message = "Your zz-gentoo-tui settings are read as before; the next apply moves them to zz-emberge".into();
         }
@@ -715,8 +970,20 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(security::check());
         });
-        self.advisories = None;
+        // The last result at once, until the new one comes
+        match security::load_cache() {
+            Some((list, when)) => {
+                self.advisories = Some(Ok(list));
+                self.advisories_from = Some(when);
+            }
+            None => self.advisories = None,
+        }
         self.advisories_rx = Some(rx);
+    }
+
+    /// A security check is running
+    pub fn checking_security(&self) -> bool {
+        self.advisories_rx.is_some()
     }
 
     /// How many advisories affect the system (0 while checking)
@@ -729,18 +996,98 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         self.bridge.list();
+        let mut dirty = true;
+        let mut drawn = Instant::now();
         while !self.quit {
-            self.tick();
-            terminal.draw(|f| ui::draw(f, self))?;
-            if event::poll(Duration::from_millis(40))? {
-                match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key)?,
-                    Event::Mouse(mouse) => self.on_mouse(mouse),
-                    _ => {}
+            dirty |= self.tick();
+            // Elapsed-time counters move while something runs or loads
+            let live = self.live();
+            if live && drawn.elapsed() >= LIVE_REDRAW {
+                dirty = true;
+            }
+            if dirty {
+                // One update per frame, so terminals never show half a frame
+                let _ = queue!(std::io::stdout(), BeginSynchronizedUpdate);
+                let drawn_ok = terminal.draw(|f| ui::draw(f, self));
+                // Escape sequences for the terminal itself (clipboard)
+                if let Some(osc) = self.osc.take() {
+                    use std::io::Write as _;
+                    let _ = std::io::stdout().write_all(osc.as_bytes());
+                }
+                let _ = execute!(std::io::stdout(), EndSynchronizedUpdate);
+                drawn_ok?;
+                drawn = Instant::now();
+                dirty = false;
+            }
+            // Wait for input; wake up for workers' results and output often
+            // enough that they show at once
+            let wait = if self.busy() { BUSY_POLL } else { IDLE_POLL };
+            if event::poll(wait)? {
+                // Handle every queued event before drawing again
+                loop {
+                    match event::read()? {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            self.on_key(key)?;
+                            dirty = true;
+                        }
+                        Event::Mouse(mouse) => {
+                            // Plain moves change nothing
+                            if !matches!(mouse.kind, MouseEventKind::Moved) {
+                                self.on_mouse(mouse);
+                                dirty = true;
+                            }
+                        }
+                        Event::Paste(text) => {
+                            self.on_paste(&text);
+                            dirty = true;
+                        }
+                        Event::Resize(..) | Event::FocusGained => dirty = true,
+                        _ => {}
+                    }
+                    if self.quit || !event::poll(Duration::ZERO)? {
+                        break;
+                    }
                 }
             }
         }
+        if let Mode::Running(runner) = &mut self.mode {
+            runner.kill();
+        }
+        if let Some(runner) = &mut self.background {
+            runner.kill();
+        }
         Ok(())
+    }
+
+    /// Something shows a counting clock (not for screen readers: a
+    /// changing screen makes them read it again and again)
+    fn live(&self) -> bool {
+        if self.screen_reader {
+            return false;
+        }
+        if self
+            .background
+            .as_ref()
+            .is_some_and(|r| r.finished.is_none())
+        {
+            return true;
+        }
+        match &self.mode {
+            Mode::Running(runner) => runner.finished.is_none(),
+            Mode::Preview(view) => view.rx.is_some(),
+            _ => false,
+        }
+    }
+
+    /// A worker may answer soon: poll for it often
+    fn busy(&self) -> bool {
+        self.live()
+            || self.loading
+            || self.refreshing
+            || !self.in_flight.is_empty()
+            || self.advisories_rx.is_some()
+            || self.selected_at.elapsed() < INFO_DELAY * 2
+            || self.bridge.waiting()
     }
 
     pub fn current_cp(&self) -> Option<&str> {
@@ -781,27 +1128,68 @@ impl App {
         true
     }
 
-    fn tick(&mut self) {
+    /// Takes in the workers' results; true when the screen needs drawing
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
         match &mut self.mode {
             Mode::Preview(view) => {
                 if let Some(preview) = view.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     view.preview = Some(preview);
                     view.rx = None;
+                    changed = true;
                 }
             }
-            Mode::Running(runner) => runner.poll(),
+            Mode::Running(runner) => {
+                let was_running = runner.finished.is_none();
+                changed |= runner.poll();
+                if was_running {
+                    if let Some((ok, took)) = runner.finished {
+                        let tail = runner.tail(12);
+                        self.script_ended(ok, took, &tail);
+                    }
+                }
+            }
             _ => {}
+        }
+        if let Some(runner) = &mut self.background {
+            let was_running = runner.finished.is_none();
+            changed |= runner.poll();
+            if was_running {
+                if let Some((ok, took)) = runner.finished {
+                    let tail = runner.tail(12);
+                    self.script_ended(ok, took, &tail);
+                    let key = self.keys.key(Ctx::Global, "show-run");
+                    self.message = if ok {
+                        format!("emerge finished: {key} shows it")
+                    } else {
+                        format!("emerge stopped with an error: {key} shows it")
+                    };
+                }
+            }
         }
         if let Some(result) = self
             .advisories_rx
             .as_ref()
             .and_then(|rx| rx.try_recv().ok())
         {
-            self.advisories = Some(result);
+            changed = true;
             self.advisories_rx = None;
+            match result {
+                Ok(list) => {
+                    security::save_cache(&list, &timestamp());
+                    self.advisories = Some(Ok(list));
+                    self.advisories_from = None;
+                }
+                // Offline or no glsa-check: the last result stays, marked
+                Err(e) if self.advisories_from.is_some() => {
+                    self.message = format!("Security check failed ({e}); showing the last one");
+                }
+                Err(e) => self.advisories = Some(Err(e)),
+            }
             self.sec_sel = self.sec_sel.min(self.affecting().saturating_sub(1));
         }
         while let Ok(response) = self.bridge.responses.try_recv() {
+            changed = true;
             match response {
                 Response::List {
                     arch,
@@ -830,9 +1218,40 @@ impl App {
                     self.globals = Some(globals);
                 }
                 Response::Repos(info) => self.repo_info = Some(info),
+                Response::Ebuild(text) => {
+                    if let Mode::Ebuild(view) = &mut self.mode {
+                        if view.cpv == text.cpv {
+                            // Something else of it installed: the changes are what to read
+                            view.diff =
+                                !text.installed_cpv.is_empty() && text.installed_cpv != text.cpv;
+                            view.answer = Some(Ok(text));
+                        }
+                    }
+                }
+                Response::Error { request, message }
+                    if request.starts_with("ebuild ") && matches!(self.mode, Mode::Ebuild(_)) =>
+                {
+                    if let Mode::Ebuild(view) = &mut self.mode {
+                        view.answer = Some(Err(message));
+                    }
+                }
+                Response::Why(answer) => {
+                    if let Mode::Why(view) = &mut self.mode {
+                        if view.cp == answer.cp {
+                            view.answer = Some(Ok(answer));
+                        }
+                    }
+                }
                 Response::Info(info) => {
                     self.in_flight.remove(&info.cp);
                     self.cache.insert(info.cp.clone(), info);
+                }
+                Response::Error { request, message }
+                    if request.starts_with("why ") && matches!(self.mode, Mode::Why(_)) =>
+                {
+                    if let Mode::Why(view) = &mut self.mode {
+                        view.answer = Some(Err(message));
+                    }
                 }
                 Response::Error { request, message } => match request.strip_prefix("info ") {
                     Some(cp) => {
@@ -848,11 +1267,12 @@ impl App {
             }
         }
         if self.selected_at.elapsed() < INFO_DELAY {
-            return;
+            return changed;
         }
         if let Some(cp) = self.current_cp().map(str::to_owned) {
             if self.request(&cp) {
-                return;
+                // Shows "loading"
+                return true;
             }
         }
         // Idle: load the neighbours, so moving one row shows them at once
@@ -865,16 +1285,51 @@ impl App {
                 }
             }
         }
+        changed
+    }
+
+    fn in_scope(&self, p: &PkgEntry) -> bool {
+        match self.scope {
+            Scope::All => true,
+            Scope::Installed => p.installed,
+            Scope::World => self.world.contains(&p.cp),
+            Scope::Changed => {
+                self.queue.contains(&p.cp)
+                    || self.remove.contains(&p.cp)
+                    || self.pending.use_flags.contains_key(&p.cp)
+                    || self.pending.keywords.contains(&p.cp)
+                    || self.pending.licenses.contains_key(&p.cp)
+                    || self.saved.use_flags.contains_key(&p.cp)
+                    || self.saved.keywords.contains(&p.cp)
+                    || self.pending.env.contains_key(&p.cp)
+            }
+            Scope::Overlay => !p.repos.is_empty(),
+        }
+    }
+
+    /// The next scope: all, installed, world, changed
+    fn cycle_scope(&mut self) {
+        self.scope = match self.scope {
+            Scope::All => Scope::Installed,
+            Scope::Installed => Scope::World,
+            Scope::World => Scope::Changed,
+            Scope::Changed => Scope::Overlay,
+            Scope::Overlay => Scope::All,
+        };
+        let keep = self.current_cp().map(str::to_owned);
+        self.refilter(keep);
+        self.message = format!("Showing {} packages", self.scope.label());
     }
 
     fn refilter(&mut self, keep: Option<String>) {
-        let query = self.query.to_lowercase();
+        let filter = Filter::parse(&self.query);
         let mut scored: Vec<(u8, usize)> = self
             .packages
             .iter()
             .enumerate()
-            .filter(|(_, p)| !self.installed_only || p.installed)
-            .filter_map(|(i, p)| score(&p.cp, &self.haystack[i], &query).map(|s| (s, i)))
+            .filter(|(_, p)| self.in_scope(p))
+            .filter(|(i, p)| filter.keeps(p, &self.haystack[*i]))
+            .filter_map(|(i, p)| score(&p.cp, &self.haystack[i], &filter.words).map(|s| (s, i)))
             .collect();
         // Stable: equal scores stay in alphabetical order
         scored.sort_by_key(|&(s, _)| s);
@@ -1188,8 +1643,8 @@ impl App {
 
     // ----- pending changes and undo -----
 
-    fn checkpoint(&mut self) {
-        self.history.push(Snapshot {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
             pending: self.pending.clone(),
             queue: self.queue.clone(),
             remove: self.remove.clone(),
@@ -1199,27 +1654,50 @@ impl App {
             profile_new: self.profile_new.clone(),
             repo_enable: self.repo_enable.clone(),
             repo_disable: self.repo_disable.clone(),
-        });
+        }
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        self.pending = s.pending;
+        self.queue = s.queue;
+        self.remove = s.remove;
+        self.update_world = s.update_world;
+        self.depclean = s.depclean;
+        self.make_conf = s.make_conf;
+        self.profile_new = s.profile_new;
+        self.repo_enable = s.repo_enable;
+        self.repo_disable = s.repo_disable;
+    }
+
+    fn checkpoint(&mut self) {
+        self.history.push(self.snapshot());
         if self.history.len() > UNDO_LIMIT {
             self.history.remove(0);
         }
+        // A new change: what was undone cannot be redone any more
+        self.future.clear();
     }
 
     fn undo(&mut self) {
         match self.history.pop() {
             Some(s) => {
-                self.pending = s.pending;
-                self.queue = s.queue;
-                self.remove = s.remove;
-                self.update_world = s.update_world;
-                self.depclean = s.depclean;
-                self.make_conf = s.make_conf;
-                self.profile_new = s.profile_new;
-                self.repo_enable = s.repo_enable;
-                self.repo_disable = s.repo_disable;
-                self.message = "Undone".into();
+                self.future.push(self.snapshot());
+                self.restore(s);
+                let redo = self.keys.key(Ctx::Global, "redo");
+                self.message = format!("Undone ({redo} redoes it)");
             }
             None => self.message = "Nothing to undo".into(),
+        }
+    }
+
+    fn redo(&mut self) {
+        match self.future.pop() {
+            Some(s) => {
+                self.history.push(self.snapshot());
+                self.restore(s);
+                self.message = "Redone".into();
+            }
+            None => self.message = "Nothing to redo".into(),
         }
     }
 
@@ -1262,6 +1740,22 @@ impl App {
                 .filter(|cp| self.pending.licenses.get(*cp) != self.saved.licenses.get(*cp))
                 .cloned()
                 .map(PendingItem::License),
+        );
+        let env: BTreeSet<&String> = self
+            .pending
+            .env
+            .keys()
+            .chain(self.saved.env.keys())
+            .collect();
+        items.extend(
+            env.into_iter()
+                .filter(|cp| {
+                    let empty = BTreeSet::new();
+                    self.pending.env.get(*cp).unwrap_or(&empty)
+                        != self.saved.env.get(*cp).unwrap_or(&empty)
+                })
+                .cloned()
+                .map(PendingItem::Env),
         );
         if let Some(p) = &self.profile_new {
             items.push(PendingItem::Profile(p.clone()));
@@ -1365,6 +1859,14 @@ impl App {
                     self.pending.licenses.remove(cp);
                 }
             },
+            PendingItem::Env(cp) => match self.saved.env.get(cp) {
+                Some(e) => {
+                    self.pending.env.insert(cp.clone(), e.clone());
+                }
+                None => {
+                    self.pending.env.remove(cp);
+                }
+            },
         }
     }
 
@@ -1431,6 +1933,11 @@ impl App {
 
     /// Shows the preview, worked out on a thread by emerge --pretend
     fn open_apply(&mut self) {
+        if self.background.is_some() {
+            let key = self.keys.key(Ctx::Global, "show-run");
+            self.message = format!("emerge is still in its pane ({key}): finish that first");
+            return;
+        }
         if !self.has_changes() {
             self.message =
                 "Nothing to apply: queue packages with +, switch flags with Space".into();
@@ -1443,9 +1950,12 @@ impl App {
             let _ = tx.send(preflight::run(&for_thread));
         });
         self.mode = Mode::Preview(Box::new(PreviewView {
+            unread_news: self.unread_news(),
             plan,
             preview: None,
             rx: Some(rx),
+            tab: 0,
+            next_review: 0,
             started: Instant::now(),
             scroll: 0,
         }));
@@ -1479,7 +1989,13 @@ impl App {
 
     /// Runs a script as root in the pane
     fn start_script(&mut self, script: &str) {
+        if self.background.is_some() {
+            let key = self.keys.key(Ctx::Global, "show-run");
+            self.message = format!("emerge is still in its pane ({key}): finish that first");
+            return;
+        }
         self.build_times = History::load().ok();
+        self.log_entry("ran as root", script);
         let started = stage::privilege_prefix().and_then(|prefix| {
             let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((120, 40));
             Runner::start(
@@ -1518,6 +2034,77 @@ impl App {
     }
 
     /// Back from the pane: reload what changed on the system
+    /// Stages the changes emerge asked for, then asks it again
+    fn accept_suggestions(&mut self, suggestions: &[preflight::Suggestion]) {
+        use preflight::Suggestion;
+        self.checkpoint();
+        for s in suggestions {
+            match s {
+                Suggestion::Use(atom, flags) => {
+                    let cp = stage::atom_cp(atom);
+                    let entry = self.pending.use_flags.entry(cp).or_default();
+                    for flag in flags {
+                        match flag.strip_prefix('-') {
+                            Some(name) => entry.insert(name.to_owned(), false),
+                            None => entry.insert(flag.to_owned(), true),
+                        };
+                    }
+                }
+                Suggestion::Keyword(atom) => {
+                    self.pending.keywords.insert(stage::atom_cp(atom));
+                }
+                Suggestion::License(atom, licenses) => {
+                    self.pending
+                        .licenses
+                        .entry(stage::atom_cp(atom))
+                        .or_default()
+                        .extend(licenses.iter().cloned());
+                }
+                Suggestion::Unmask(atom) => {
+                    self.pending.mask.remove(atom);
+                    self.pending.unmask.insert(atom.clone());
+                }
+            }
+        }
+        self.mode = Mode::Normal;
+        self.open_apply();
+        let undo = self.keys.key(Ctx::Global, "undo");
+        self.message = format!(
+            "Staged {} change(s) emerge asked for; checking again ({undo} takes them back)",
+            suggestions.len()
+        );
+    }
+
+    /// The root script stopped: log it, and tell the user who may be away
+    fn script_ended(&mut self, ok: bool, took: Duration, tail: &str) {
+        let secs = took.as_secs();
+        let how_long = format!("{}m {:02}s", secs / 60, secs % 60);
+        if ok {
+            self.log_entry(&format!("finished in {how_long}"), "");
+        } else {
+            self.log_entry(&format!("stopped with an error after {how_long}"), tail);
+        }
+        if self.notify {
+            // The bell marks the terminal tab; notify-send reaches the desktop
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(b"\x07");
+            let _ = std::io::stdout().flush();
+            let (title, body) = if ok {
+                ("emberge: done", format!("Finished in {how_long}"))
+            } else {
+                (
+                    "emberge: stopped",
+                    format!("Stopped with an error after {how_long}"),
+                )
+            };
+            let _ = std::process::Command::new("notify-send")
+                .args(["--app-name=emberge", title, &body])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+
     fn finish_run(&mut self) -> Result<()> {
         let success = match &self.mode {
             Mode::Running(runner) => runner.finished.is_some_and(|(ok, _)| ok),
@@ -1675,13 +2262,88 @@ impl App {
         }
     }
 
-    fn on_key(&mut self, key: KeyEvent) -> Result<()> {
-        // The pane gets every key while the script runs, Ctrl-C included
+    /// Pasted text goes into the input being typed in, never to commands:
+    /// a paste of "Dq" must not depclean and quit
+    fn on_paste(&mut self, text: &str) {
         if let Mode::Running(runner) = &mut self.mode {
-            match key.code {
-                KeyCode::PageUp => runner.scroll_by(10),
-                KeyCode::PageDown => runner.scroll_by(-10),
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') if runner.finished.is_some() => {
+            if runner.finished.is_none() {
+                runner.send_paste(text);
+            }
+            return;
+        }
+        // One line, without control characters
+        let line: String = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if matches!(self.mode, Mode::Overlays) && self.repo_typing {
+            self.repo_filter.push_str(&line);
+            self.repo_sel.select(Some(0));
+        } else if matches!(self.mode, Mode::Settings) && self.settings_view.typing {
+            self.settings_view.filter.push_str(&line);
+            self.settings_view.options.select(Some(0));
+        } else if matches!(self.mode, Mode::Normal) && self.focus == Focus::Search {
+            self.query.push_str(&line);
+            self.query_cursor = self.query.chars().count();
+            self.refilter(None);
+        } else {
+            self.message = "Paste into the search (press / first)".into();
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Result<()> {
+        // The pane gets every key while the script runs, Ctrl-C included,
+        // but scrolling and zoom
+        if let Mode::Running(runner) = &mut self.mode {
+            let mapped = self.keys.translate(Ctx::Running, key);
+            let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+            match mapped {
+                Some(k) if k.code == KeyCode::PageUp => runner.scroll_by(10),
+                Some(k) if k.code == KeyCode::PageDown => runner.scroll_by(-10),
+                Some(k) if k == ctrl_z => self.zoomed = !self.zoomed,
+                Some(k) if k == KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL) => {
+                    self.jobs_view = !self.jobs_view
+                }
+                Some(k)
+                    if k == KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+                        && runner.finished.is_none() =>
+                {
+                    self.message = if runner.toggle_stop_after() {
+                        if runner.stop_after.is_some() {
+                            "emerge stops once the packages building now are done".into()
+                        } else {
+                            "Stopping emerge now: nothing was being built".into()
+                        }
+                    } else {
+                        "emerge goes on to the end".into()
+                    };
+                }
+                Some(k)
+                    if matches!(k.code, KeyCode::Char('r') | KeyCode::Char('s'))
+                        && runner.finished.is_some_and(|(ok, _)| !ok) =>
+                {
+                    let skip = k.code == KeyCode::Char('s');
+                    self.finish_run()?;
+                    self.start_script(if skip {
+                        "emerge --resume --skipfirst --verbose"
+                    } else {
+                        "emerge --resume --verbose"
+                    });
+                }
+                Some(k)
+                    if k == KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)
+                        && runner.finished.is_none() =>
+                {
+                    if let Mode::Running(r) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                        self.background = Some(r);
+                    }
+                    let key = self.keys.key(Ctx::Global, "show-run");
+                    self.message = format!("emerge goes on in the background: {key} shows it");
+                }
+                Some(k) if k.code == KeyCode::Enter && runner.finished.is_some() => {
                     self.finish_run()?
                 }
                 _ if runner.finished.is_none() => runner.send_key(key),
@@ -1691,18 +2353,170 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
-            self.quit = true;
+            if self
+                .background
+                .as_ref()
+                .is_some_and(|r| r.finished.is_none())
+            {
+                self.message = "emerge is still running: wait for it before quitting".into();
+            } else {
+                self.quit = true;
+            }
             return Ok(());
         }
         self.message.clear();
+        // Screens with their own typing
         match &mut self.mode {
             Mode::Help => {
+                self.key_help(key);
+                return Ok(());
+            }
+            Mode::Palette(_) => {
+                self.key_palette(key)?;
+                return Ok(());
+            }
+            Mode::Welcome(view) => {
+                let last = WELCOME.len() - 1;
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => view.sel = view.sel.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                        view.sel = (view.sel + 1).min(last)
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                        let n = WELCOME[view.sel].1.len();
+                        view.choice[view.sel] = (view.choice[view.sel] + 1) % n;
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        let n = WELCOME[view.sel].1.len();
+                        view.choice[view.sel] = (view.choice[view.sel] + n - 1) % n;
+                    }
+                    KeyCode::Enter => {
+                        let choice = view.choice;
+                        self.save_welcome(choice);
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.mode = Mode::Normal;
+                        self.message = format!(
+                            "Kept the defaults: {} changes them",
+                            crate::config::path().display()
+                        );
+                    }
+                    _ => {}
+                }
+                return Ok(());
+            }
+            Mode::Backups(view) => {
+                let last = view.list.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if !view.confirm => {
+                        view.sel = view.sel.saturating_sub(1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !view.confirm => {
+                        view.sel = (view.sel + 1).min(last)
+                    }
+                    KeyCode::Enter if !view.confirm && !view.list.is_empty() => view.confirm = true,
+                    KeyCode::Char('A') | KeyCode::Enter if view.confirm => {
+                        let script = stage::restore_script(&view.list[view.sel]);
+                        self.start_script(&script);
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') if view.confirm => view.confirm = false,
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('B') => {
+                        self.mode = Mode::Normal
+                    }
+                    _ => {}
+                }
+                return Ok(());
+            }
+            Mode::WhichKey(_) => {
                 self.mode = Mode::Normal;
+                // Esc or the leader again: only closes. Any other key runs
+                // as if pressed in the list
+                if key.code != KeyCode::Esc && key.code != KeyCode::Char(' ') {
+                    return self.on_key(key);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let typing = (matches!(self.mode, Mode::Normal) && self.focus == Focus::Search)
+            || (matches!(self.mode, Mode::Overlays) && self.repo_typing)
+            || (matches!(self.mode, Mode::Settings) && self.settings_view.typing);
+        // The palette opens from the search too, with Ctrl-P
+        let palette = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        if typing && key == palette && matches!(self.mode, Mode::Normal) {
+            self.open_palette();
+            return Ok(());
+        }
+        let key = match self.key_ctx() {
+            Some(ctx) if !typing => match self.keys.translate(ctx, key) {
+                Some(k) => k,
+                None => return Ok(()),
+            },
+            _ => key,
+        };
+        match &mut self.mode {
+            Mode::Log => {
+                self.key_log(key);
+                return Ok(());
+            }
+            Mode::Why(_) => {
+                self.key_why(key);
+                return Ok(());
+            }
+            Mode::Env(view) => {
+                let last = stage::PRESETS.len() - 1;
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => view.sel = view.sel.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => view.sel = (view.sel + 1).min(last),
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        let cp = view.cp.clone();
+                        let preset = stage::PRESETS[view.sel].name.to_owned();
+                        self.checkpoint();
+                        let set = self.pending.env.entry(cp.clone()).or_default();
+                        if !set.remove(&preset) {
+                            set.insert(preset);
+                        }
+                        if set.is_empty() {
+                            self.pending.env.remove(&cp);
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('E') => {
+                        self.mode = Mode::Normal
+                    }
+                    _ => {}
+                }
+                return Ok(());
+            }
+            Mode::Ebuild(view) => {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        view.scroll = view.scroll.saturating_add(1)
+                    }
+                    KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(20),
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        view.scroll = view.scroll.saturating_add(20)
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => view.scroll = 0,
+                    KeyCode::Char('d') | KeyCode::Tab => {
+                        view.diff = !view.diff;
+                        view.scroll = 0;
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('e') => {
+                        self.mode = match view.back.take() {
+                            Some(back) => *back,
+                            None => Mode::Normal,
+                        }
+                    }
+                    _ => {}
+                }
                 return Ok(());
             }
             Mode::Preview(view) => {
                 match key.code {
-                    KeyCode::Char('y') | KeyCode::Enter => match &view.preview {
+                    // A again commits, as aptitude's g does: the preview is
+                    // always seen first
+                    KeyCode::Char('y') | KeyCode::Enter | KeyCode::Char('A') => match &view.preview {
                         Some(p) if p.ok && !view.has_work() => {
                             self.close_preview();
                             self.message = "Nothing to do".into();
@@ -1717,7 +2531,62 @@ impl App {
                     KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
                     KeyCode::PageDown => view.scroll = view.scroll.saturating_add(10),
                     KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(10),
-                    KeyCode::Char('n') | KeyCode::Char('q') | KeyCode::Esc => self.close_preview(),
+                    KeyCode::Tab => {
+                        view.tab = (view.tab + 1) % PREVIEW_TABS.len() as u8;
+                        view.scroll = 0;
+                    }
+                    KeyCode::BackTab => {
+                        let n = PREVIEW_TABS.len() as u8;
+                        view.tab = (view.tab + n - 1) % n;
+                        view.scroll = 0;
+                    }
+                    KeyCode::Char('a') => {
+                        let suggestions = view
+                            .preview
+                            .as_ref()
+                            .map(|p| p.suggestions.clone())
+                            .unwrap_or_default();
+                        if suggestions.is_empty() {
+                            self.message = "emerge asks for no changes".into();
+                        } else {
+                            self.accept_suggestions(&suggestions);
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        let overlays: Vec<(String, String)> = view
+                            .preview
+                            .iter()
+                            .flat_map(|p| p.entries.iter())
+                            .filter_map(|e| e.overlay_build())
+                            .map(|(cpv, repo)| (cpv.to_owned(), repo.to_owned()))
+                            .collect();
+                        if overlays.is_empty() {
+                            let listed = view.preview.as_ref().is_some_and(|p| !p.entries.is_empty());
+                            self.message = if listed {
+                                "Nothing here is built from an overlay".into()
+                            } else {
+                                "emerge listed nothing to build yet".into()
+                            };
+                        } else {
+                            let (cpv, repo) = overlays[view.next_review % overlays.len()].clone();
+                            view.next_review += 1;
+                            self.message = format!(
+                                "{} of {} from overlays: Esc goes back, e there opens the next",
+                                (view.next_review - 1) % overlays.len() + 1,
+                                overlays.len()
+                            );
+                            self.bridge.ebuild(&cpv, &repo);
+                            let back = std::mem::replace(&mut self.mode, Mode::Normal);
+                            self.mode = Mode::Ebuild(Box::new(EbuildView {
+                                cpv,
+                                answer: None,
+                                diff: false,
+                                scroll: 0,
+                                back: Some(Box::new(back)),
+                            }));
+                        }
+                    }
+                    KeyCode::Esc => self.close_preview(),
                     _ => {}
                 }
                 return Ok(());
@@ -1742,7 +2611,13 @@ impl App {
                 self.key_overlays(key);
                 return Ok(());
             }
-            Mode::Running(_) | Mode::Normal => {}
+            Mode::Running(_)
+            | Mode::Normal
+            | Mode::Help
+            | Mode::Palette(_)
+            | Mode::WhichKey(_)
+            | Mode::Welcome(_)
+            | Mode::Backups(_) => {}
         }
         match self.focus {
             Focus::Search => self.key_search(key),
@@ -1869,6 +2744,419 @@ impl App {
         }
     }
 
+    /// A key, as if typed (for tests)
+    #[cfg(test)]
+    pub fn press(&mut self, key: KeyEvent) {
+        self.on_key(key).unwrap();
+    }
+
+    /// An app with fixed packages and no system state, for screen tests
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        let mut app = App::new(Bridge::offline());
+        app.advisories_rx = None;
+        app.advisories = Some(Ok(Vec::new()));
+        app.news.clear();
+        app.saved = Overrides::default();
+        app.pending = Overrides::default();
+        app.world = ["app-editors/neovim".to_owned()].into();
+        app.message.clear();
+        app.make_conf.clear();
+        app.make_conf_saved.clear();
+        let entry = |cp: &str, installed: bool, desc: &str| PkgEntry {
+            cp: cp.into(),
+            installed,
+            desc: desc.into(),
+            repos: Vec::new(),
+        };
+        app.set_packages(vec![
+            entry(
+                "app-editors/neovim",
+                true,
+                "Vim-fork focused on extensibility and agility",
+            ),
+            entry(
+                "app-editors/vim",
+                false,
+                "Vim, an improved vi-style text editor",
+            ),
+            entry("app-editors/vim-core", false, "vim and gvim shared files"),
+            entry(
+                "app-vim/gentoo-syntax",
+                true,
+                "Gentoo and portage related syntax highlighting",
+            ),
+        ]);
+        let info: PkgInfo = serde_json::from_str(
+            r#"{"cp": "app-editors/neovim", "target": "0.11.5", "visible": true,
+                "description": "Vim-fork focused on extensibility and agility",
+                "homepage": "https://neovim.io", "license": "Apache-2.0 vim",
+                "versions": [
+                  {"version": "0.11.5", "slot": "0", "repo": "gentoo", "masks": [], "installed": true},
+                  {"version": "9999", "slot": "0", "repo": "gentoo", "masks": ["missing keyword"], "installed": false}],
+                "installed": ["0.11.5"],
+                "flags": [
+                  {"name": "lua_single_target_luajit", "enabled": true, "default": true, "installed": true,
+                   "desc": "Build for LuaJIT", "origin": "profile", "group": "lua_single_target"},
+                  {"name": "nvimpager", "enabled": false, "default": false, "installed": false,
+                   "desc": "Install nvimpager symlink", "origin": "off by default", "group": ""},
+                  {"name": "test", "enabled": false, "default": false, "installed": false,
+                   "desc": "Enable dependencies and/or preparations necessary to run tests",
+                   "origin": "profile (masked)", "group": ""}],
+                "binhost": true,
+                "binaries": [["lua_single_target_luajit"]],
+                "bin_alternative": null}"#,
+        )
+        .expect("test package info");
+        app.cache.insert(info.cp.clone(), info);
+        app.loading = false;
+        app.refreshing = false;
+        app.query.clear();
+        app.refilter(None);
+        // Never ask for more: the bridge is offline
+        app.selected_at = Instant::now() - Duration::from_secs(60);
+        app
+    }
+
+    /// Where the keys are now, for the keymap; None while typing in a
+    /// screen without its own keys
+    pub fn key_ctx(&self) -> Option<Ctx> {
+        Some(match &self.mode {
+            Mode::Normal => match self.focus {
+                Focus::Search => return None,
+                Focus::List => Ctx::List,
+                Focus::Flags => Ctx::Flags,
+                Focus::Versions => Ctx::Versions,
+            },
+            Mode::Preview(_) => Ctx::Preview,
+            Mode::Running(_) => Ctx::Running,
+            Mode::Pending => Ctx::Pending,
+            Mode::News => Ctx::News,
+            Mode::Security => Ctx::Security,
+            Mode::Settings => Ctx::Settings,
+            Mode::Overlays => Ctx::Overlays,
+            Mode::Help
+            | Mode::Palette(_)
+            | Mode::Log
+            | Mode::Why(_)
+            | Mode::Ebuild(_)
+            | Mode::Env(_)
+            | Mode::WhichKey(_)
+            | Mode::Welcome(_)
+            | Mode::Backups(_) => return None,
+        })
+    }
+
+    fn open_palette(&mut self) {
+        let ctx = self.key_ctx().or(match self.mode {
+            Mode::Normal => Some(Ctx::List),
+            _ => None,
+        });
+        self.mode = Mode::Palette(PaletteView {
+            query: String::new(),
+            cursor: 0,
+            sel: 0,
+            ctx,
+        });
+    }
+
+    /// The actions the palette offers from where it was opened, matching
+    /// its query: (index in BINDINGS)
+    pub fn palette_items(&self) -> Vec<usize> {
+        let Mode::Palette(view) = &self.mode else {
+            return Vec::new();
+        };
+        let chain: &[Ctx] = view.ctx.map_or(&[], |c| c.chain());
+        let query = view.query.to_lowercase();
+        let mut found: Vec<(usize, usize)> = keys::BINDINGS
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| chain.contains(&b.ctx))
+            // Moving around is not worth a command
+            .filter(|(_, b)| {
+                !matches!(
+                    b.action,
+                    "up" | "down" | "page-up" | "page-down" | "top" | "bottom" | "palette"
+                )
+            })
+            .filter_map(|(i, b)| {
+                let text = format!("{} {}", b.action.replace('-', " "), b.desc).to_lowercase();
+                fuzzy_score(&text, &query).map(|s| (s, i))
+            })
+            .collect();
+        found.sort_by_key(|&(s, i)| (s, i));
+        found.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn key_palette(&mut self, key: KeyEvent) -> Result<()> {
+        let items = self.palette_items();
+        let Mode::Palette(view) = &mut self.mode else {
+            return Ok(());
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Up => view.sel = view.sel.saturating_sub(1),
+            KeyCode::Char('p') | KeyCode::Char('k') if ctrl => {
+                view.sel = view.sel.saturating_sub(1)
+            }
+            KeyCode::Down => view.sel = (view.sel + 1).min(items.len().saturating_sub(1)),
+            KeyCode::Char('n') | KeyCode::Char('j') if ctrl => {
+                view.sel = (view.sel + 1).min(items.len().saturating_sub(1))
+            }
+            _ if edit_line(&mut view.query, &mut view.cursor, key) => view.sel = 0,
+            KeyCode::Enter => {
+                let Some(&index) = items.get(view.sel) else {
+                    return Ok(());
+                };
+                let ctx = keys::BINDINGS[index].ctx;
+                let event = self.keys.event_for(index);
+                // Back where it was opened, then as if the key was pressed
+                self.mode = match ctx {
+                    Ctx::Global | Ctx::List | Ctx::Flags | Ctx::Versions => Mode::Normal,
+                    Ctx::Preview | Ctx::Running => return Ok(()),
+                    Ctx::Pending => Mode::Pending,
+                    Ctx::News => Mode::News,
+                    Ctx::Security => Mode::Security,
+                    Ctx::Settings => Mode::Settings,
+                    Ctx::Overlays => Mode::Overlays,
+                };
+                if self.focus == Focus::Search {
+                    self.focus = Focus::List;
+                }
+                self.dispatch(event)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Runs the handler for a key that is already the canonical one
+    fn dispatch(&mut self, key: KeyEvent) -> Result<()> {
+        match &self.mode {
+            Mode::Pending => self.key_pending(key),
+            Mode::News => self.key_news(key),
+            Mode::Security => self.key_security(key),
+            Mode::Settings => self.key_settings(key),
+            Mode::Overlays => self.key_overlays(key),
+            Mode::Normal => match self.focus {
+                Focus::Search | Focus::List => {
+                    if !self.key_common(key) {
+                        self.key_list(key);
+                    }
+                }
+                Focus::Flags => {
+                    if !self.key_common(key) {
+                        self.key_flags(key);
+                    }
+                }
+                Focus::Versions => {
+                    if !self.key_common(key) {
+                        self.key_versions(key);
+                    }
+                }
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn key_help(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc if !self.help_filter.is_empty() => {
+                self.help_filter.clear();
+                self.help_scroll = 0;
+            }
+            KeyCode::Esc | KeyCode::Char('?') => self.mode = Mode::Normal,
+            KeyCode::Char('q') if self.help_filter.is_empty() => self.mode = Mode::Normal,
+            KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+            KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+            KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.help_scroll = self.help_scroll.saturating_add(10)
+            }
+            KeyCode::Backspace => {
+                self.help_filter.pop();
+                self.help_scroll = 0;
+            }
+            KeyCode::Char('u') if ctrl => self.help_filter.clear(),
+            KeyCode::Char(c) if !ctrl => {
+                self.help_filter.push(c);
+                self.help_scroll = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn key_log(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.log_scroll = self.log_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.log_scroll = self.log_scroll.saturating_add(1)
+            }
+            KeyCode::PageUp => self.log_scroll = self.log_scroll.saturating_sub(10),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.log_scroll = self.log_scroll.saturating_add(10)
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('!') => self.mode = Mode::Normal,
+            _ => {}
+        }
+    }
+
+    fn open_why(&mut self, cp: &str) {
+        if !self.is_installed(cp) {
+            self.message = format!("{cp} is not installed: nothing needs it yet");
+            return;
+        }
+        self.bridge.why(cp);
+        self.mode = Mode::Why(Box::new(WhyView {
+            cp: cp.to_owned(),
+            answer: None,
+            scroll: 0,
+        }));
+    }
+
+    fn key_why(&mut self, key: KeyEvent) {
+        let Mode::Why(view) = &mut self.mode else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => view.scroll = view.scroll.saturating_add(1),
+            KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(10),
+            KeyCode::PageDown | KeyCode::Char(' ') => view.scroll = view.scroll.saturating_add(10),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('w') => self.mode = Mode::Normal,
+            _ => {}
+        }
+    }
+
+    fn toggle_mouse(&mut self) {
+        self.mouse = !self.mouse;
+        let _ = if self.mouse {
+            execute!(std::io::stdout(), EnableMouseCapture)
+        } else {
+            execute!(std::io::stdout(), DisableMouseCapture)
+        };
+        let key = self.keys.key(Ctx::Global, "mouse");
+        self.message = if self.mouse {
+            format!("Mouse on: click and scroll here ({key} gives it back to the terminal)")
+        } else {
+            format!("Mouse off: the terminal selects and copies text ({key} takes it back)")
+        };
+    }
+
+    /// Copies text to the clipboard through the terminal (OSC 52), which
+    /// works over SSH too; terminals that do not support it ignore it
+    fn copy(&mut self, text: &str) {
+        self.osc = Some(format!("\x1b]52;c;{}\x07", base64(text.as_bytes())));
+        self.message = format!("Copied {text} (if the terminal allows OSC 52)");
+    }
+
+    /// Writes the queued packages as a Portage set file, in emberge's state
+    /// folder: copied to /etc/portage/sets, emerge @emberge installs them
+    fn export_set(&mut self) {
+        if self.queue.is_empty() {
+            self.message = "Nothing is queued for installation".into();
+            return;
+        }
+        let path = crate::config::state_dir().join("emberge.set");
+        let mut text = String::from("# Packages queued in emberge\n");
+        for cp in &self.queue {
+            text.push_str(cp);
+            text.push('\n');
+        }
+        let written = std::fs::create_dir_all(crate::config::state_dir())
+            .and_then(|_| std::fs::write(&path, text));
+        self.message = match written {
+            Ok(()) => format!(
+                "Saved {} package(s) in {}: copy it to /etc/portage/sets/emberge, then emerge @emberge",
+                self.queue.len(),
+                path.display()
+            ),
+            Err(e) => format!("Could not write {}: {e}", path.display()),
+        };
+    }
+
+    /// Writes the first start's choices to the config file; what can change
+    /// now does
+    fn save_welcome(&mut self, choice: [usize; 6]) {
+        self.mode = Mode::Normal;
+        let value = |i: usize| WELCOME[i].1[choice[i]];
+        let text = format!(
+            "# emberge's settings: emberge --dump-config shows every one\n[ui]\ntheme = \"{}\"\nmouse = {}\nmarks = \"{}\"\nnotify = {}\nscreen_reader = {}\n",
+            value(0),
+            value(1),
+            value(2),
+            value(3),
+            value(4)
+        ) + &keys::preset(value(5));
+        let path = crate::config::path();
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&path, text));
+        if let Err(e) = written {
+            self.message = format!("Could not write {}: {e}", path.display());
+            return;
+        }
+        if (value(1) == "true") != self.mouse {
+            self.toggle_mouse();
+        }
+        self.notify = value(3) == "true";
+        self.screen_reader = value(4) == "true";
+        // The keys at once: the file just written, read back
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let (config, _) = crate::config::parse(&text);
+            self.keys = Keymap::new(&config.keys).0;
+        }
+        self.message = format!(
+            "Saved in {} (colours and symbols from the next start) · ? lists every key",
+            path.display()
+        );
+    }
+
+    /// What in the config could not be used: the first in the status bar,
+    /// all of them in the log (!)
+    pub fn config_problems(&mut self, problems: &[String]) {
+        let Some(first) = problems.first() else {
+            return;
+        };
+        self.log.push(LogEntry {
+            when: timestamp(),
+            what: format!("config: {}", crate::config::path().display()),
+            detail: problems.join("\n"),
+        });
+        let more = match problems.len() {
+            1 => String::new(),
+            n => format!(" (and {} more: ! lists them)", n - 1),
+        };
+        self.message = format!("Config: {first}{more}");
+    }
+
+    /// Records a command run as root, or a result, in the log (also kept in
+    /// $XDG_STATE_HOME/emberge/log)
+    fn log_entry(&mut self, what: &str, detail: &str) {
+        let when = timestamp();
+        let entry = LogEntry {
+            when: when.clone(),
+            what: what.to_owned(),
+            detail: detail.to_owned(),
+        };
+        let dir = crate::config::state_dir();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("log"))
+            {
+                let _ = writeln!(f, "# {when} {what}\n{}", detail.trim_end());
+            }
+        }
+        self.log.push(entry);
+    }
+
     fn key_versions(&mut self, key: KeyEvent) {
         let count = self
             .current_cp()
@@ -1881,6 +3169,29 @@ impl App {
                 .versions
                 .select(Some((at + 1).min(count.saturating_sub(1)))),
             KeyCode::Char('m') => self.toggle_version_mask(false),
+            KeyCode::Char('e') => {
+                let chosen = self
+                    .current_cp()
+                    .and_then(|cp| self.cache.get(cp))
+                    .and_then(|info| {
+                        // The table shows the newest first
+                        info.versions
+                            .iter()
+                            .rev()
+                            .nth(at)
+                            .map(|v| (format!("{}-{}", info.cp, v.version), v.repo.clone()))
+                    });
+                if let Some((cpv, repo)) = chosen {
+                    self.bridge.ebuild(&cpv, &repo);
+                    self.mode = Mode::Ebuild(Box::new(EbuildView {
+                        cpv,
+                        answer: None,
+                        diff: false,
+                        scroll: 0,
+                        back: None,
+                    }));
+                }
+            }
             KeyCode::Char('M') => self.toggle_version_mask(true),
             KeyCode::Esc
             | KeyCode::Tab
@@ -1907,28 +3218,14 @@ impl App {
         let page = self.page.max(1) as isize;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            // Readline: Ctrl-U clears the line, Ctrl-W deletes the last word
-            KeyCode::Char('u') if ctrl => {
-                self.query.clear();
-                self.refilter(None);
-            }
-            KeyCode::Char('w') if ctrl => {
-                let kept = self.query.trim_end().rfind(' ').map_or(0, |i| i + 1);
-                self.query.truncate(kept);
-                self.refilter(None);
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.query.push(c);
-                self.refilter(None);
-            }
-            KeyCode::Backspace => {
-                self.query.pop();
-                self.refilter(None);
-            }
+            // Readline editing: arrows, Home/End, Ctrl-A/E/U/K/W, Alt-B/F
+            KeyCode::Char(_)
+                if ctrl
+                    && !matches!(
+                        key.code,
+                        KeyCode::Char('a' | 'e' | 'u' | 'k' | 'w' | 'b' | 'f' | 'h' | 'y')
+                    ) => {}
+            _ if edit_line(&mut self.query, &mut self.query_cursor, key) => self.refilter(None),
             KeyCode::Up => self.move_by(-1),
             KeyCode::Down => self.move_by(1),
             KeyCode::PageUp => self.move_by(-page),
@@ -1952,7 +3249,42 @@ impl App {
                 return true;
             }
             KeyCode::Char('?') => {
+                self.help_filter.clear();
+                self.help_scroll = 0;
                 self.mode = Mode::Help;
+                return true;
+            }
+            KeyCode::Char(':') => {
+                self.open_palette();
+                return true;
+            }
+            // Panes by number, as their titles show
+            KeyCode::Char('1') => {
+                self.focus = Focus::Search;
+                return true;
+            }
+            KeyCode::Char('2') => {
+                self.focus = Focus::List;
+                return true;
+            }
+            KeyCode::Char('3') => {
+                self.enter_flags();
+                if self.focus != Focus::Flags {
+                    self.message = "This package has no USE flags (or is still loading)".into();
+                }
+                return true;
+            }
+            KeyCode::Char('!') => {
+                self.log_scroll = 0;
+                self.mode = Mode::Log;
+                return true;
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.redo();
+                return true;
+            }
+            KeyCode::Char('m') if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.toggle_mouse();
                 return true;
             }
             KeyCode::Char('c') => {
@@ -1988,6 +3320,18 @@ impl App {
                 self.open_settings();
                 return true;
             }
+            KeyCode::Char('B') => {
+                self.mode = Mode::Backups(BackupsView {
+                    list: stage::backups(std::path::Path::new(stage::BACKUP_DIR)),
+                    sel: 0,
+                    confirm: false,
+                });
+                return true;
+            }
+            KeyCode::F(1) => {
+                self.mode = Mode::Welcome(WelcomeView::default());
+                return true;
+            }
             KeyCode::Char('O') => {
                 if !self.repo_asked {
                     self.bridge.repos();
@@ -2008,6 +3352,25 @@ impl App {
                     self.news_scroll = 0;
                     self.mode = Mode::News;
                 }
+                return true;
+            }
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                match self.background.take() {
+                    Some(r) => self.mode = Mode::Running(r),
+                    None => self.message = "Nothing runs in the background".into(),
+                }
+                return true;
+            }
+            KeyCode::Char('q') | KeyCode::Char('Q')
+                if self
+                    .background
+                    .as_ref()
+                    .is_some_and(|r| r.finished.is_none()) =>
+            {
+                let key = self.keys.key(Ctx::Global, "show-run");
+                self.message = format!(
+                    "emerge is still running ({key} shows it): wait for it before quitting"
+                );
                 return true;
             }
             KeyCode::Char('q') if self.has_changes() => {
@@ -2054,7 +3417,7 @@ impl App {
                 }
             }
 
-            KeyCode::Char('v') => {
+            KeyCode::Char('v') | KeyCode::Char('4') => {
                 let has = self.cache.get(&cp).is_some_and(|i| !i.versions.is_empty());
                 if has {
                     self.focus = Focus::Versions;
@@ -2075,8 +3438,15 @@ impl App {
                 }
             }
             KeyCode::Char('b') => self.match_binary(),
+            KeyCode::Char('w') => self.open_why(&cp),
+            KeyCode::Char('E') => self.mode = Mode::Env(EnvView { cp, sel: 0 }),
+            KeyCode::Char('y') => self.copy(&cp),
             KeyCode::Char('I') => {
-                self.installed_only = !self.installed_only;
+                self.scope = if self.scope == Scope::Installed {
+                    Scope::All
+                } else {
+                    Scope::Installed
+                };
                 self.refilter(Some(cp));
             }
             _ => return false,
@@ -2089,6 +3459,8 @@ impl App {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
+            KeyCode::Char('s') => self.cycle_scope(),
+            KeyCode::Char(' ') => self.mode = Mode::WhichKey(Ctx::List),
             KeyCode::PageUp => self.move_by(-page),
             KeyCode::PageDown => self.move_by(page),
             KeyCode::Home | KeyCode::Char('g') => self.move_by(isize::MIN / 2),
@@ -2166,9 +3538,24 @@ impl App {
         }
     }
 
+    /// The news items shown (all, or the unread ones): indices into news
+    pub fn news_visible(&self) -> Vec<usize> {
+        (0..self.news.len())
+            .filter(|&i| !self.news_unread_only || self.news[i].unread)
+            .collect()
+    }
+
     fn key_news(&mut self, key: KeyEvent) {
-        let last = self.news.len().saturating_sub(1);
+        let last = self.news_visible().len().saturating_sub(1);
         match key.code {
+            KeyCode::Char('f') => {
+                self.news_unread_only = !self.news_unread_only;
+                self.news_sel = 0;
+                self.news_scroll = 0;
+                if self.news_unread_only && self.news_visible().is_empty() {
+                    self.message = "Every news item is read: f shows them all".into();
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.news_sel = self.news_sel.saturating_sub(1);
                 self.news_scroll = 0;
@@ -2220,15 +3607,150 @@ impl App {
             }
             KeyCode::Char('u') => self.undo(),
             KeyCode::Char('A') => self.open_apply(),
+            KeyCode::Char('e') => self.export_set(),
             KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('q') => self.mode = Mode::Normal,
             _ => {}
         }
     }
 }
 
+/// Scores text against a query for the command palette: every word of the
+/// query must appear in order as a subsequence of the text; lower is better
+/// (words found whole and early rank first). None when it does not match
+/// How well `text` matches `query` (nucleo, as in helix's pickers): lower is
+/// better, None when it does not match
+pub fn fuzzy_score(text: &str, query: &str) -> Option<usize> {
+    use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+    use nucleo_matcher::{Config, Matcher, Utf32Str};
+    if query.trim().is_empty() {
+        return Some(0);
+    }
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let score = pattern.score(Utf32Str::new(text, &mut buf), &mut matcher)?;
+    // Letters scattered across the whole text match anything
+    let min = query.split_whitespace().count() as u32 * 16 * 2;
+    (score >= min).then(|| (u32::MAX - score) as usize)
+}
+
+/// A short tip at start, a different one each day
+fn tip_of_the_day() -> &'static str {
+    const TIPS: &[&str] = &[
+        "Tip: Space in the list shows the keys that work there",
+        "Tip: : or Ctrl-P finds any command by name",
+        "Tip: w tells why a package is installed",
+        "Tip: s cycles all, installed, world, changed and overlay packages",
+        "Tip: search with cat:www, ::guru, desc:word or !bin",
+        "Tip: E sets build options for one package (jobs, LTO, compiler)",
+        "Tip: Ctrl-X while emerge runs stops it after the current package",
+        "Tip: ! shows every command emberge ran as root",
+        "Tip: B puts back the files an apply replaced",
+        "Tip: y copies the package's name, over SSH too",
+    ];
+    let day = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400);
+    TIPS[day as usize % TIPS.len()]
+}
+
+/// Edits a one-line text with a key (tui-input's readline keys). Returns
+/// whether the text changed.
+pub fn edit_line(text: &mut String, cursor: &mut usize, key: KeyEvent) -> bool {
+    use tui_input::backend::crossterm::to_input_request;
+    let Some(req) = to_input_request(&Event::Key(key)) else {
+        return false;
+    };
+    let at = (*cursor).min(text.chars().count());
+    let mut input = tui_input::Input::new(std::mem::take(text)).with_cursor(at);
+    let changed = input.handle(req).is_some_and(|c| c.value);
+    *cursor = input.cursor();
+    *text = input.value().to_owned();
+    changed
+}
+
+/// Standard base64, for OSC 52
+pub fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, &b| n << 8 | b as u32) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The local time, as date prints it, for the log
+fn timestamp() -> String {
+    std::process::Command::new("date")
+        .arg("+%Y-%m-%d %H:%M:%S")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// The packages in the world file: installed on purpose
+fn read_world() -> BTreeSet<String> {
+    std::fs::read_to_string("/var/lib/portage/world")
+        .unwrap_or_default()
+        .lines()
+        .map(|l| crate::stage::atom_cp(l.trim().split(':').next().unwrap_or("")))
+        .filter(|cp| cp.contains('/'))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_filters() {
+        let pkg = |cp: &str, repos: &[&str]| PkgEntry {
+            cp: cp.into(),
+            installed: false,
+            desc: String::new(),
+            repos: repos.iter().map(|r| r.to_string()).collect(),
+        };
+        let f = Filter::parse("cat:www browser !bin");
+        assert_eq!(f.words, "browser");
+        assert!(f.keeps(
+            &pkg("www-client/firefox", &[]),
+            "www-client/firefox firefox web browser"
+        ));
+        assert!(!f.keeps(
+            &pkg("www-client/firefox-bin", &[]),
+            "www-client/firefox-bin firefox web browser"
+        ));
+        assert!(!f.keeps(&pkg("net-misc/curl", &[]), "net-misc/curl browser"));
+        assert_eq!(Filter::parse("cat: !").words, "");
+        // ::repo and desc:
+        let f = Filter::parse("::guru desc:portage");
+        assert_eq!(f.words, "");
+        let haystack = "app-portage/carnage tui front-end for portage";
+        assert!(f.keeps(&pkg("app-portage/carnage", &["guru"]), haystack));
+        assert!(!f.keeps(&pkg("app-portage/carnage", &[]), haystack));
+        assert!(!f.keeps(&pkg("app-misc/foo", &["guru"]), "app-misc/foo other"));
+        let gentoo_only = Filter::parse("::gentoo");
+        assert!(gentoo_only.keeps(&pkg("app-misc/foo", &[]), ""));
+        assert!(!gentoo_only.keeps(&pkg("app-misc/foo", &["guru"]), ""));
+    }
+
+    #[test]
+    fn palette_matching() {
+        assert!(fuzzy_score("mouse mouse on or off", "mouse").is_some());
+        assert!(fuzzy_score("versions go to the versions", "mouse").is_none());
+        assert!(fuzzy_score("update world update the whole system", "upd wor").is_some());
+        assert_eq!(base64(b"hi"), "aGk=");
+        assert_eq!(base64(b"emberge"), "ZW1iZXJnZQ==");
+    }
 
     #[test]
     fn exact_name_beats_prefix_beats_substring() {
@@ -2309,6 +3831,8 @@ mod tests {
                 .map(|b| b.iter().map(|s| s.to_string()).collect())
                 .collect(),
             bin_alternative: None,
+            maintainers: None,
+            last_rites: String::new(),
         }
     }
 

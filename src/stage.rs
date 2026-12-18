@@ -13,13 +13,67 @@ use anyhow::{bail, Context, Result};
 /// The name of emberge's file in each package.* directory
 pub const OWN_NAME: &str = "zz-emberge";
 /// The package.* directories emberge keeps a file in
-pub const DIRS: [&str; 5] = [
+pub const DIRS: [&str; 6] = [
     "package.use",
     "package.accept_keywords",
     "package.mask",
     "package.unmask",
     "package.license",
+    "package.env",
 ];
+
+/// A per-package build setting: an env file emberge writes in
+/// /etc/portage/env, named emberge-<name>.conf, and lists in package.env
+pub struct Preset {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub desc: &'static str,
+    pub text: &'static str,
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        name: "jobs-2",
+        label: "2 build jobs",
+        desc: "for big packages that run out of memory with the usual number of jobs",
+        text: "MAKEOPTS=\"-j2\"\n",
+    },
+    Preset {
+        name: "no-lto",
+        label: "no link-time optimisation",
+        desc: "for packages that fail to build or misbehave with -flto",
+        text: "CFLAGS=\"${CFLAGS} -fno-lto\"\nCXXFLAGS=\"${CXXFLAGS} -fno-lto\"\nFCFLAGS=\"${FCFLAGS} -fno-lto\"\nFFLAGS=\"${FFLAGS} -fno-lto\"\nLDFLAGS=\"${LDFLAGS} -fno-lto\"\n",
+    },
+    Preset {
+        name: "clang",
+        label: "build with Clang",
+        desc: "CC=clang and the LLVM tools (needs llvm-core/clang)",
+        text: "CC=\"clang\"\nCXX=\"clang++\"\nAR=\"llvm-ar\"\nNM=\"llvm-nm\"\nRANLIB=\"llvm-ranlib\"\n",
+    },
+    Preset {
+        name: "gcc",
+        label: "build with GCC",
+        desc: "for packages that fail with Clang when it is the default",
+        text: "CC=\"gcc\"\nCXX=\"g++\"\nAR=\"gcc-ar\"\nNM=\"gcc-nm\"\nRANLIB=\"gcc-ranlib\"\n",
+    },
+    Preset {
+        name: "debug",
+        label: "debugging symbols",
+        desc: "-ggdb3, kept apart in /usr/lib/debug (for backtraces and gdb)",
+        text: "CFLAGS=\"${CFLAGS} -ggdb3\"\nCXXFLAGS=\"${CXXFLAGS} -ggdb3\"\nFEATURES=\"${FEATURES} splitdebug compressdebug\"\n",
+    },
+    Preset {
+        name: "on-disk",
+        label: "build on disk",
+        desc: "in /var/tmp/notmpfs instead of a tmpfs, for builds too big for memory",
+        text: "PORTAGE_TMPDIR=\"/var/tmp/notmpfs\"\n",
+    },
+];
+
+/// The env file of a preset
+pub fn preset_file(name: &str) -> String {
+    format!("emberge-{name}.conf")
+}
 pub const USE_FILE: &str = "/etc/portage/package.use/zz-emberge";
 /// The same files under the project's first name: read, and replaced by the
 /// new ones at the next apply
@@ -55,19 +109,23 @@ pub struct Overrides {
     pub unmask: BTreeSet<String>,
     /// package -> licenses accepted for it
     pub licenses: BTreeMap<String, BTreeSet<String>>,
+    /// package -> build presets (package.env)
+    pub env: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// One of emberge's files, as it is and as it would be written
 #[derive(Debug, Clone)]
 pub struct OwnFile {
     pub dir: &'static str,
+    /// zz-emberge, or an env file's name
+    pub name: String,
     pub old: String,
     pub new: String,
 }
 
 impl OwnFile {
     pub fn path(&self) -> String {
-        own_path(self.dir)
+        format!("/etc/portage/{}/{}", self.dir, self.name)
     }
 }
 
@@ -93,6 +151,7 @@ impl Overrides {
             mask: parse_keywords(&read(&own_path("package.mask"))),
             unmask: parse_keywords(&read(&own_path("package.unmask"))),
             licenses: parse_licenses(&read(&own_path("package.license"))),
+            env: parse_env(&read(&own_path("package.env"))),
         }
     }
 
@@ -103,6 +162,12 @@ impl Overrides {
             "package.accept_keywords" => self.keywords_text(arch),
             "package.mask" => lines(self.mask.iter().cloned()),
             "package.unmask" => lines(self.unmask.iter().cloned()),
+            "package.env" => lines(self.env.iter().filter(|(_, p)| !p.is_empty()).map(
+                |(cp, p)| {
+                    let files: Vec<String> = p.iter().map(|n| preset_file(n)).collect();
+                    format!("{cp} {}", files.join(" "))
+                },
+            )),
             "package.license" => lines(self.licenses.iter().filter(|(_, l)| !l.is_empty()).map(
                 |(cp, l)| format!("{cp} {}", l.iter().cloned().collect::<Vec<_>>().join(" ")),
             )),
@@ -112,13 +177,29 @@ impl Overrides {
 
     /// Every file of emberge's, from `saved` to `self`
     pub fn files(&self, saved: &Overrides, arch: &str) -> Vec<OwnFile> {
-        DIRS.iter()
+        let mut files: Vec<OwnFile> = DIRS
+            .iter()
             .map(|&dir| OwnFile {
                 dir,
+                name: OWN_NAME.to_owned(),
                 old: saved.text(dir, arch),
                 new: self.text(dir, arch),
             })
-            .collect()
+            .collect();
+        // The env file of every preset in use, as emberge writes it (one
+        // edited by hand is put back); unused ones stay as they are
+        let used: BTreeSet<&str> = self.env.values().flatten().map(String::as_str).collect();
+        for preset in PRESETS.iter().filter(|p| used.contains(p.name)) {
+            let name = preset_file(preset.name);
+            let old = fs::read_to_string(format!("/etc/portage/env/{name}")).unwrap_or_default();
+            files.push(OwnFile {
+                dir: "env",
+                name,
+                old,
+                new: format!("{HEADER}{}", preset.text),
+            });
+        }
+        files
     }
 
     pub fn use_text(&self) -> String {
@@ -156,6 +237,26 @@ fn lines(entries: impl Iterator<Item = String>) -> String {
         s.push('\n');
     }
     s
+}
+
+/// package.env lines naming emberge's env files: cat/pkg emberge-x.conf ...
+fn parse_env(text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in content_lines(text) {
+        let mut tokens = line.split_whitespace();
+        let Some(atom) = tokens.next() else { continue };
+        for file in tokens {
+            if let Some(name) = file
+                .strip_prefix("emberge-")
+                .and_then(|n| n.strip_suffix(".conf"))
+            {
+                map.entry(atom.to_owned())
+                    .or_default()
+                    .insert(name.to_owned());
+            }
+        }
+    }
+    map
 }
 
 fn parse_licenses(text: &str) -> BTreeMap<String, BTreeSet<String>> {
@@ -307,9 +408,94 @@ pub fn work_dir() -> Result<PathBuf> {
 /// run emerge, then remove `removable` (the packages the preview found that
 /// nothing needs), then, with `cleanup`, run a full depclean. `ask` keeps
 /// emerge's own question.
+/// Where the files emberge replaces are kept, one folder per apply
+pub const BACKUP_DIR: &str = "/var/lib/emberge/backup";
+
+/// One backup: the files of /etc kept before an apply replaced them
+#[derive(Debug, Clone)]
+pub struct Backup {
+    /// The folder's name: the date and time of the apply
+    pub name: String,
+    /// The files, as their paths on the system (/etc/portage/...)
+    pub files: Vec<String>,
+}
+
+/// The backups, newest first
+pub fn backups(root: &Path) -> Vec<Backup> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if let Ok(rel) = path.strip_prefix(base) {
+                out.push(format!("/{}", rel.display()));
+            }
+        }
+    }
+    let mut list: Vec<Backup> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| {
+            let mut files = Vec::new();
+            walk(&e.path(), &e.path(), &mut files);
+            files.sort();
+            Backup {
+                name: e.file_name().to_string_lossy().into_owned(),
+                files,
+            }
+        })
+        .filter(|b| !b.files.is_empty())
+        .collect();
+    list.sort_by(|a, b| b.name.cmp(&a.name));
+    list
+}
+
+/// Puts a backup's files back, keeping the ones they replace in a new
+/// backup first (so a restore can be undone too)
+pub fn restore_script(backup: &Backup) -> String {
+    let from = format!("{BACKUP_DIR}/{}", backup.name);
+    let mut lines = vec![
+        "set -e".to_owned(),
+        format!("B={}/$(date +%Y%m%d-%H%M%S)", sh_quote(BACKUP_DIR)),
+        "echo \">>> The files it replaces are kept in $B\"".to_owned(),
+    ];
+    for file in &backup.files {
+        let q = sh_quote(file);
+        let src = sh_quote(&format!("{from}{file}"));
+        lines.push(format!(
+            "if [ -e {q} ]; then mkdir -p \"$B$(dirname {q})\" && cp -a {q} \"$B\"{q}; fi"
+        ));
+        lines.push(format!("mkdir -p \"$(dirname {q})\" && cp -a {src} {q}"));
+        lines.push(format!(
+            "echo {}",
+            sh_quote(&format!(">>> Restored {file}"))
+        ));
+    }
+    lines.join("\n")
+}
+
 pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Result<String> {
     let dir = work_dir()?;
     let mut lines = vec!["set -e".to_owned()];
+    // Every file is copied here before it is replaced, so any apply can be
+    // undone by hand
+    let mut backed_up = false;
+    let mut backup = |lines: &mut Vec<String>, dest: &str| {
+        if !backed_up {
+            lines.push(format!("B={}/$(date +%Y%m%d-%H%M%S)", sh_quote(BACKUP_DIR)));
+            lines.push("echo \">>> The files it replaces are kept in $B\"".to_owned());
+            backed_up = true;
+        }
+        let q = sh_quote(dest);
+        lines.push(format!(
+            "if [ -e {q} ]; then mkdir -p \"$B$(dirname {q})\" && cp -a {q} \"$B\"{q}; fi"
+        ));
+    };
     for file in &plan.files {
         // Moving from the old-name files writes the new ones in any case
         let migrating = !plan.legacy.is_empty()
@@ -319,7 +505,7 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
         }
         let dest = file.path();
         let new = &file.new;
-        let name = file.dir;
+        let name = format!("{}-{}", file.dir, file.name);
         let parent = Path::new(&dest).parent().context("bad path")?;
         if parent.exists() && !parent.is_dir() {
             bail!(
@@ -330,12 +516,17 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
         }
         let staged = dir.join(name);
         fs::write(&staged, new).with_context(|| format!("could not write {}", staged.display()))?;
+        backup(&mut lines, &dest);
         lines.push(format!(
             "install -D -m 0644 {} {}",
             sh_quote(&staged.to_string_lossy()),
             sh_quote(&dest)
         ));
         lines.push(format!("echo {}", sh_quote(&format!(">>> Wrote {dest}"))));
+        if file.name == preset_file("on-disk") {
+            // Where that preset builds
+            lines.push("install -d -m 0775 -o portage -g portage /var/tmp/notmpfs".to_owned());
+        }
     }
     if !plan.legacy.is_empty() {
         let files: Vec<String> = plan.legacy.iter().map(|p| sh_quote(p)).collect();
@@ -360,9 +551,10 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
         let staged = dir.join("make.conf");
         fs::write(&staged, &plan.make_conf_new)
             .with_context(|| format!("could not write {}", staged.display()))?;
+        backup(&mut lines, crate::settings::MAKE_CONF);
         let dest = sh_quote(crate::settings::MAKE_CONF);
-        let backup = sh_quote(&format!("{}.emberge.bak", crate::settings::MAKE_CONF));
-        lines.push(format!("cp -a {dest} {backup}"));
+        let bak = sh_quote(&format!("{}.emberge.bak", crate::settings::MAKE_CONF));
+        lines.push(format!("cp -a {dest} {bak}"));
         lines.push(format!(
             "install -m 0644 {} {dest}",
             sh_quote(&staged.to_string_lossy())
@@ -577,6 +769,89 @@ mod tests {
         let disable = s.find("eselect repository disable 'kde'").unwrap();
         let emerge = s.find("emerge --verbose 'app-editors/neovim'").unwrap();
         assert!(enable < emerge && emerge < disable);
+    }
+
+    #[test]
+    fn restores_a_backup() {
+        let root = std::env::temp_dir().join(format!("emberge-test-{}", std::process::id()));
+        let dir = root.join("20261218-090000/etc/portage/package.use");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("zz-emberge"), "a/b x\n").unwrap();
+        fs::create_dir_all(root.join("20261217-080000")).unwrap();
+        let list = backups(&root);
+        fs::remove_dir_all(&root).unwrap();
+        // The empty one is left out
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].files, ["/etc/portage/package.use/zz-emberge"]);
+        let s = restore_script(&list[0]);
+        assert!(s.contains(
+            "cp -a '/var/lib/emberge/backup/20261218-090000/etc/portage/package.use/zz-emberge' '/etc/portage/package.use/zz-emberge'"
+        ));
+        // What is there now is kept first
+        let keep = s
+            .find("cp -a '/etc/portage/package.use/zz-emberge' \"$B\"")
+            .unwrap();
+        assert!(keep < s.find(">>> Restored").unwrap());
+        let check = std::process::Command::new("sh")
+            .args(["-n", "-c", &s])
+            .status()
+            .unwrap();
+        assert!(check.success());
+    }
+
+    #[test]
+    fn package_env_presets() {
+        let mut o = Overrides::default();
+        o.env
+            .entry("www-client/chromium".into())
+            .or_default()
+            .extend(["jobs-2".to_owned(), "on-disk".to_owned()]);
+        let text = o.text("package.env", "amd64");
+        assert!(text.contains("www-client/chromium emberge-jobs-2.conf emberge-on-disk.conf"));
+        assert_eq!(parse_env(&text), o.env);
+        let files = o.files(&Overrides::default(), "amd64");
+        let env: Vec<String> = files
+            .iter()
+            .filter(|f| f.dir == "env")
+            .map(|f| f.path())
+            .collect();
+        assert_eq!(
+            env,
+            [
+                "/etc/portage/env/emberge-jobs-2.conf",
+                "/etc/portage/env/emberge-on-disk.conf"
+            ]
+        );
+        let mut p = plan();
+        p.files = files;
+        let s = script(&p, &[], false, false).unwrap();
+        assert!(s.contains("install -d -m 0775 -o portage -g portage /var/tmp/notmpfs"));
+        assert!(s.contains("'/etc/portage/package.env/zz-emberge'"));
+    }
+
+    #[test]
+    fn backs_up_before_writing() {
+        let mut p = plan();
+        p.files = vec![OwnFile {
+            dir: "package.use",
+            name: OWN_NAME.to_owned(),
+            old: String::new(),
+            new: "app-editors/neovim lua\n".into(),
+        }];
+        let s = script(&p, &[], false, false).unwrap();
+        let backup = s
+            .find("cp -a '/etc/portage/package.use/zz-emberge'")
+            .unwrap();
+        let write = s.find("install -D -m 0644").unwrap();
+        assert!(s.contains("B='/var/lib/emberge/backup'/$(date"));
+        assert!(backup < write);
+        // It is valid shell
+        let ok = std::process::Command::new("sh")
+            .args(["-n", "-c", &s])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{s}");
     }
 
     #[test]

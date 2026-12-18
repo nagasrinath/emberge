@@ -3,7 +3,9 @@
 
 use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Advisory {
     /// "202301-02"
     pub id: String,
@@ -140,4 +142,33 @@ mod tests {
         };
         assert_eq!(fix_script(&[adv]), "glsa-check --nocolor --fix 202405-01\n");
     }
+}
+
+/// The last check's result, kept so the screen has something at once and
+/// offline: (advisories, when it was checked)
+#[derive(Serialize, Deserialize)]
+struct Cache {
+    when: String,
+    advisories: Vec<Advisory>,
+}
+
+fn cache_path() -> std::path::PathBuf {
+    crate::config::state_dir().join("glsa.json")
+}
+
+pub fn save_cache(advisories: &[Advisory], when: &str) {
+    let cache = Cache {
+        when: when.to_owned(),
+        advisories: advisories.to_vec(),
+    };
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let _ = std::fs::create_dir_all(crate::config::state_dir());
+        let _ = std::fs::write(cache_path(), text);
+    }
+}
+
+pub fn load_cache() -> Option<(Vec<Advisory>, String)> {
+    let text = std::fs::read_to_string(cache_path()).ok()?;
+    let cache: Cache = serde_json::from_str(&text).ok()?;
+    Some((cache.advisories, cache.when))
 }

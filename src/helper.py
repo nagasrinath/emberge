@@ -276,12 +276,26 @@ def main():
         installed = set(vardb.cp_all())
         names = all_cps() | installed
         descs = descriptions(installed)
+        # The overlays each package is in (Gentoo's own repository is left out)
+        in_repos = {}
+        for repo in portdb.getRepositories():
+            if repo == "gentoo":
+                continue
+            path = portdb.getRepositoryPath(repo)
+            for cp in portdb.cp_all(trees=[path]) if path else []:
+                in_repos.setdefault(cp, []).append(repo)
         return {
             "kind": "list",
             "arch": settings.get("ARCH", "amd64"),
             "repos": {r: portdb.getRepositoryPath(r) for r in portdb.getRepositories()},
             "packages": [
-                {"cp": cp, "installed": cp in installed, "desc": descs.get(cp, "")} for cp in sorted(names)
+                {
+                    "cp": cp,
+                    "installed": cp in installed,
+                    "desc": descs.get(cp, ""),
+                    "repos": in_repos.get(cp, []),
+                }
+                for cp in sorted(names)
             ],
         }
 
@@ -360,6 +374,23 @@ def main():
         if not cp.endswith("-bin") and cp + "-bin" in all_cps():
             alternative = cp + "-bin"
 
+        # Who looks after it, and whether it is about to be removed
+        maintainers, last_rites = [], ""
+        if available:
+            from portage.xml.metadata import MetaDataXML
+
+            meta = os.path.join(portdb.getRepositoryPath(repo) or "", cp, "metadata.xml")
+            try:
+                maintainers = [m.email or m.name or "" for m in MetaDataXML(meta, None).maintainers()]
+            except Exception:
+                maintainers = None
+            try:
+                reason = portage.getmaskingreason(target, settings=settings, portdb=portdb, myrepo=repo) or ""
+            except Exception:
+                reason = ""
+            if "removal" in reason.lower():
+                last_rites = " ".join(l.lstrip("# ") for l in reason.splitlines() if l.startswith("#")).strip()
+
         return {
             "kind": "info",
             "cp": cp,
@@ -374,6 +405,8 @@ def main():
             "binhost": state["binhost"],
             "binaries": builds,
             "bin_alternative": alternative,
+            "maintainers": maintainers,
+            "last_rites": last_rites,
         }
 
     def incremental(value):
@@ -546,6 +579,127 @@ def main():
         ]
         return {"kind": "repos", "available": available, "enabled": enabled, "note": note}
 
+    reverse_cache = {}
+
+    def reverse_deps():
+        """For every installed cat/pkg, the installed packages depending on
+        it: {cp: [(cpv, kind, atom)]}. Built once (a few seconds)."""
+        if reverse_cache:
+            return reverse_cache
+        from portage.dep import use_reduce, Atom
+
+        kinds = (("RDEPEND", "runtime"), ("DEPEND", "build"), ("BDEPEND", "build"), ("PDEPEND", "post"), ("IDEPEND", "install"))
+        for cpv in vardb.cpv_all():
+            try:
+                values = vardb.aux_get(cpv, [k for k, _ in kinds] + ["USE", "EAPI"])
+            except KeyError:
+                continue
+            use = set(values[-2].split())
+            eapi = values[-1] or None
+            for (_, kind), value in zip(kinds, values):
+                if not value.strip():
+                    continue
+                try:
+                    atoms = use_reduce(value, uselist=use, eapi=eapi, opconvert=False, flat=True, token_class=Atom)
+                except Exception:
+                    continue
+                for atom in atoms:
+                    if not isinstance(atom, Atom) or atom.blocker:
+                        continue
+                    reverse_cache.setdefault(atom.cp, []).append((cpv, kind, str(atom)))
+        reverse_cache.setdefault("", [])
+        return reverse_cache
+
+    def why(cp):
+        world = set()
+        try:
+            with open(os.path.join(settings["EROOT"], "var/lib/portage/world")) as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("@"):
+                        world.add(portage.dep.Atom(line).cp)
+        except (OSError, portage.exception.InvalidAtom):
+            pass
+        system = set()
+        try:
+            for atom in settings.packages:
+                system.add(portage.dep.Atom(atom.lstrip("*")).cp)
+        except Exception:
+            pass
+        rdeps = reverse_deps()
+        needers = {}
+        for cpv, kind, atom in rdeps.get(cp, []):
+            entry = needers.setdefault(cpv, {"cpv": cpv, "kinds": [], "atom": atom, "in_world": False})
+            if kind not in entry["kinds"]:
+                entry["kinds"].append(kind)
+            entry["in_world"] = portage.versions.cpv_getkey(cpv) in world
+        # Shortest path up to something installed on purpose
+        roots = world | system
+        chain = []
+        if cp not in roots:
+            seen = {cp: None}
+            queue = [cp]
+            found = None
+            while queue and found is None:
+                nxt = []
+                for node in queue:
+                    for cpv, _, _ in rdeps.get(node, []):
+                        parent = portage.versions.cpv_getkey(cpv)
+                        if parent in seen:
+                            continue
+                        seen[parent] = node
+                        if parent in roots:
+                            found = parent
+                            break
+                        nxt.append(parent)
+                    if found:
+                        break
+                queue = nxt
+            node = found
+            while node is not None:
+                chain.append(node)
+                node = seen[node]
+        return {
+            "kind": "why",
+            "cp": cp,
+            "in_world": cp in world,
+            "in_system": cp in system,
+            "needed_by": sorted(needers.values(), key=lambda e: (not e["in_world"], e["cpv"])),
+            "chain": chain,
+        }
+
+    def ebuild(arg):
+        """The ebuild of a version in a repository, and the installed
+        copy's ebuild (to see what changed)"""
+        cpv, _, repo = arg.partition(" ")
+        path = portdb.findname(cpv, myrepo=repo or None)
+        if not path:
+            raise ValueError(f"no ebuild for {cpv} in {repo or 'any repository'}")
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        cp = portage.versions.cpv_getkey(cpv)
+        installed = vardb.match(cp)
+        installed_cpv = ""
+        installed_text = ""
+        if installed:
+            installed_cpv = installed[-1]
+            pf = installed_cpv.split("/", 1)[1]
+            vdb = os.path.join(settings["EROOT"], "var/db/pkg", installed_cpv, pf + ".ebuild")
+            try:
+                with open(vdb, encoding="utf-8", errors="replace") as f:
+                    installed_text = f.read()
+            except OSError:
+                installed_cpv = ""
+        return {
+            "kind": "ebuild",
+            "cpv": cpv,
+            "repo": repo,
+            "path": path,
+            "text": text,
+            "installed_cpv": installed_cpv,
+            "installed_text": installed_text,
+        }
+
     for line in sys.stdin:
         request = line.strip()
         if not request:
@@ -560,6 +714,10 @@ def main():
                 answer = globals_()
             elif command == "repos":
                 answer = repos()
+            elif command == "why":
+                answer = why(arg)
+            elif command == "ebuild":
+                answer = ebuild(arg)
             else:
                 raise ValueError(f"unknown request {command!r}")
         except Exception as e:

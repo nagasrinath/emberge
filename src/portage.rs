@@ -3,7 +3,9 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 use anyhow::{Context, Result};
@@ -17,6 +19,9 @@ pub struct PkgEntry {
     pub installed: bool,
     #[serde(default)]
     pub desc: String,
+    /// The overlays it is in (not Gentoo's repository)
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,6 +78,13 @@ pub struct PkgInfo {
     pub binaries: Vec<Vec<String>>,
     /// A prebuilt "-bin" package of the same software
     pub bin_alternative: Option<String>,
+    /// Its maintainers' addresses: empty when it has none
+    /// (maintainer-needed); None when unknown
+    #[serde(default)]
+    pub maintainers: Option<Vec<String>>,
+    /// The package.mask comment when it is masked for removal
+    #[serde(default)]
+    pub last_rites: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +92,8 @@ pub struct PkgInfo {
 pub enum Response {
     Globals(crate::settings::Globals),
     Repos(crate::repos::RepoInfo),
+    Why(WhyAnswer),
+    Ebuild(EbuildText),
     List {
         arch: String,
         packages: Vec<PkgEntry>,
@@ -97,7 +111,45 @@ pub enum Response {
 pub struct Bridge {
     requests: Sender<String>,
     pub responses: Receiver<Response>,
-    child: Child,
+    child: Option<Child>,
+    /// Requests sent and not answered yet
+    outstanding: Arc<AtomicUsize>,
+}
+
+/// An ebuild's text, and the installed copy's for comparison
+#[derive(Debug, Clone, Deserialize)]
+pub struct EbuildText {
+    pub cpv: String,
+    pub repo: String,
+    pub path: String,
+    pub text: String,
+    /// Empty when nothing of the package is installed
+    pub installed_cpv: String,
+    pub installed_text: String,
+}
+
+/// Why a package is installed: what depends on it, and a path from what
+/// was installed on purpose (the world file, or the profile's @system)
+#[derive(Debug, Clone, Deserialize)]
+pub struct WhyAnswer {
+    pub cp: String,
+    /// In the world file itself
+    pub in_world: bool,
+    /// In the profile's @system set
+    pub in_system: bool,
+    /// Installed packages that depend on it: (cpv, kinds such as
+    /// "runtime"/"build", the atom they use)
+    pub needed_by: Vec<Needer>,
+    /// From a world or @system entry down to the package, when one exists
+    pub chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Needer {
+    pub cpv: String,
+    pub kinds: Vec<String>,
+    pub atom: String,
+    pub in_world: bool,
 }
 
 impl Bridge {
@@ -113,6 +165,8 @@ impl Bridge {
         let stdout = child.stdout.take().context("no stdout for the helper")?;
         let (req_tx, req_rx) = mpsc::channel::<String>();
         let (res_tx, res_rx) = mpsc::channel();
+        let outstanding = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&outstanding);
 
         // One request at a time: write a line, read a line
         thread::spawn(move || {
@@ -139,6 +193,7 @@ impl Bridge {
                         fail(&format!("unexpected answer from the Portage helper: {e}"))
                     }),
                 };
+                counter.fetch_sub(1, Ordering::Relaxed);
                 if res_tx.send(response).is_err() {
                     break;
                 }
@@ -148,30 +203,68 @@ impl Bridge {
         Ok(Self {
             requests: req_tx,
             responses: res_rx,
-            child,
+            child: Some(child),
+            outstanding,
         })
     }
 
+    fn send(&self, request: String) {
+        self.outstanding.fetch_add(1, Ordering::Relaxed);
+        if self.requests.send(request).is_err() {
+            self.outstanding.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An answer is still to come
+    pub fn waiting(&self) -> bool {
+        self.outstanding.load(Ordering::Relaxed) > 0
+    }
+
     pub fn list(&self) {
-        let _ = self.requests.send("list".into());
+        self.send("list".into());
     }
 
     pub fn info(&self, cp: &str) {
-        let _ = self.requests.send(format!("info {cp}"));
+        self.send(format!("info {cp}"));
     }
 
     pub fn globals(&self) {
-        let _ = self.requests.send("globals".into());
+        self.send("globals".into());
     }
 
     pub fn repos(&self) {
-        let _ = self.requests.send("repos".into());
+        self.send("repos".into());
+    }
+
+    pub fn ebuild(&self, cpv: &str, repo: &str) {
+        self.send(format!("ebuild {cpv} {repo}"));
+    }
+
+    pub fn why(&self, cp: &str) {
+        self.send(format!("why {cp}"));
     }
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Bridge {
+    /// No helper: requests go nowhere (for tests of the screens)
+    pub fn offline() -> Self {
+        let (requests, _) = mpsc::channel();
+        let (_, responses) = mpsc::channel();
+        Bridge {
+            requests,
+            responses,
+            child: None,
+            outstanding: Arc::new(AtomicUsize::new(0)),
+        }
     }
 }

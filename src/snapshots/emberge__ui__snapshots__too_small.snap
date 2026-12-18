@@ -1,0 +1,14 @@
+---
+source: src/ui.rs
+expression: "render(&mut app, 40, 10)"
+---
+"The terminal is too small for emberge   "
+"40×10: it needs at least 50×14          "
+"q quits                                 "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "
+"                                        "

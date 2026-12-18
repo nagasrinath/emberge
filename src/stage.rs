@@ -1,6 +1,6 @@
-//! Staged changes, the two config files gentoo-tui owns, and applying them.
+//! Staged changes, the two config files emberge owns, and applying them.
 //!
-//! gentoo-tui only ever writes its own files. Their names start with "zz-" so
+//! emberge only ever writes its own files. Their names start with "zz-" so
 //! Portage reads them last and they win over the other files in the directory.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,11 +10,22 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-pub const USE_FILE: &str = "/etc/portage/package.use/zz-gentoo-tui";
-pub const KW_FILE: &str = "/etc/portage/package.accept_keywords/zz-gentoo-tui";
-const HEADER: &str = "# Managed by gentoo-tui: changes made here are kept, comments are not.\n";
+pub const USE_FILE: &str = "/etc/portage/package.use/zz-emberge";
+pub const KW_FILE: &str = "/etc/portage/package.accept_keywords/zz-emberge";
+/// The same files under the project's first name: read, and replaced by the
+/// new ones at the next apply
+pub const LEGACY_FILES: [&str; 2] = [
+    "/etc/portage/package.use/zz-gentoo-tui",
+    "/etc/portage/package.accept_keywords/zz-gentoo-tui",
+];
 
-/// The USE flags and testing keywords set by gentoo-tui
+/// The old-name files still on the system
+pub fn legacy_present() -> Vec<&'static str> {
+    LEGACY_FILES.into_iter().filter(|p| Path::new(p).exists()).collect()
+}
+const HEADER: &str = "# Managed by emberge: changes made here are kept, comments are not.\n";
+
+/// The USE flags and testing keywords set by emberge
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Overrides {
     /// package -> flag -> on/off
@@ -26,10 +37,14 @@ pub struct Overrides {
 impl Overrides {
     pub fn load() -> Self {
         let read = |path| fs::read_to_string(path).unwrap_or_default();
-        Self {
-            use_flags: parse_use(&read(USE_FILE)),
-            keywords: parse_keywords(&read(KW_FILE)),
+        // The old files first: what the new ones say about a flag wins
+        let mut use_flags = parse_use(&read(LEGACY_FILES[0]));
+        for (atom, flags) in parse_use(&read(USE_FILE)) {
+            use_flags.entry(atom).or_default().extend(flags);
         }
+        let mut keywords = parse_keywords(&read(LEGACY_FILES[1]));
+        keywords.extend(parse_keywords(&read(KW_FILE)));
+        Self { use_flags, keywords }
     }
 
     pub fn use_text(&self) -> String {
@@ -72,7 +87,7 @@ fn parse_use(text: &str) -> BTreeMap<String, BTreeMap<String, bool>> {
         let mut tokens = line.split_whitespace();
         let Some(atom) = tokens.next() else { continue };
         for token in tokens {
-            // "VIDEO_CARDS: ..." syntax is not written by gentoo-tui
+            // "VIDEO_CARDS: ..." syntax is not written by emberge
             if token.ends_with(':') {
                 break;
             }
@@ -93,7 +108,7 @@ fn parse_keywords(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// What "apply" does: rewrite gentoo-tui's files, then run emerge
+/// What "apply" does: rewrite emberge's files, then run emerge
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub use_old: String,
@@ -110,6 +125,25 @@ pub struct Plan {
     pub update_world: bool,
     /// Remove every package nothing needs: emerge --depclean
     pub depclean: bool,
+    /// make.conf as read, and as it would be written
+    pub make_conf_old: String,
+    pub make_conf_new: String,
+    /// The profile to switch to (as eselect profile names it)
+    pub profile: Option<String>,
+    /// Old-name files to replace with the new ones
+    pub legacy: Vec<String>,
+}
+
+impl Plan {
+    /// Whether make.conf or the profile change
+    pub fn globals_change(&self) -> bool {
+        self.make_conf_old != self.make_conf_new || self.profile.is_some()
+    }
+
+    /// Whether those changes alter what packages are built with
+    pub fn globals_rebuild(&self) -> bool {
+        self.profile.is_some() || crate::settings::needs_update(&self.make_conf_old, &self.make_conf_new)
+    }
 }
 
 /// The arguments of the install step (preview and real run), if there is one
@@ -148,7 +182,7 @@ pub fn privilege_prefix() -> Result<Option<&'static str>> {
             return Ok(Some(tool));
         }
     }
-    bail!("neither sudo nor doas was found; run gentoo-tui as root")
+    bail!("neither sudo nor doas was found; run emberge as root")
 }
 
 /// Single-quoted for sh
@@ -158,12 +192,12 @@ pub fn sh_quote(s: &str) -> String {
 
 /// A private directory for this run (staged files, the preview's config)
 pub fn work_dir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("gentoo-tui-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("emberge-{}", std::process::id()));
     fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
     Ok(dir)
 }
 
-/// The shell script that applies a plan as root: install gentoo-tui's files,
+/// The shell script that applies a plan as root: install emberge's files,
 /// run emerge, then remove `removable` (the packages the preview found that
 /// nothing needs), then, with `cleanup`, run a full depclean. `ask` keeps
 /// emerge's own question.
@@ -174,13 +208,14 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
         (USE_FILE, &plan.use_old, &plan.use_new, "use"),
         (KW_FILE, &plan.kw_old, &plan.kw_new, "keywords"),
     ] {
-        if old == new {
+        // Moving from the old-name files writes the new ones in any case
+        if old == new && plan.legacy.is_empty() {
             continue;
         }
         let parent = Path::new(dest).parent().context("bad path")?;
         if parent.exists() && !parent.is_dir() {
             bail!(
-                "{} is a file. gentoo-tui needs it to be a directory: move the file to {}/main and try again",
+                "{} is a file. emberge needs it to be a directory: move the file to {}/main and try again",
                 parent.display(),
                 parent.display()
             );
@@ -193,6 +228,35 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
             sh_quote(dest)
         ));
         lines.push(format!("echo {}", sh_quote(&format!(">>> Wrote {dest}"))));
+    }
+    if !plan.legacy.is_empty() {
+        let files: Vec<String> = plan.legacy.iter().map(|p| sh_quote(p)).collect();
+        lines.push(format!("rm -f {}", files.join(" ")));
+        lines.push("echo '>>> Moved the settings of zz-gentoo-tui to zz-emberge'".to_owned());
+    }
+    if plan.make_conf_old != plan.make_conf_new {
+        let real = Path::new(crate::settings::MAKE_CONF);
+        if real.is_dir() {
+            bail!("{} is a directory: emberge only edits a make.conf file", real.display());
+        }
+        let now = fs::read_to_string(real).unwrap_or_default();
+        if now != plan.make_conf_old {
+            bail!("{} changed since emberge read it: restart emberge and make the change again", real.display());
+        }
+        let staged = dir.join("make.conf");
+        fs::write(&staged, &plan.make_conf_new).with_context(|| format!("could not write {}", staged.display()))?;
+        let dest = sh_quote(crate::settings::MAKE_CONF);
+        let backup = sh_quote(&format!("{}.emberge.bak", crate::settings::MAKE_CONF));
+        lines.push(format!("cp -a {dest} {backup}"));
+        lines.push(format!("install -m 0644 {} {dest}", sh_quote(&staged.to_string_lossy())));
+        lines.push(format!(
+            "echo {}",
+            sh_quote(&format!(">>> Wrote {} (the old one is {}.emberge.bak)", crate::settings::MAKE_CONF, crate::settings::MAKE_CONF))
+        ));
+    }
+    if let Some(profile) = &plan.profile {
+        lines.push(format!("eselect profile set {}", sh_quote(profile)));
+        lines.push(format!("echo {}", sh_quote(&format!(">>> Profile set to {profile}"))));
     }
     let ask = if ask { " --ask" } else { "" };
     let quoted = |atoms: &[String]| atoms.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
@@ -254,6 +318,10 @@ mod tests {
             remove: vec!["sys-process/htop".into()],
             update_world: false,
             depclean: false,
+            make_conf_old: String::new(),
+            make_conf_new: String::new(),
+            profile: None,
+            legacy: Vec::new(),
         }
     }
 
@@ -274,6 +342,27 @@ mod tests {
         assert!(s.contains("emerge --verbose '--update' '--deep' '--newuse' '@world' 'app-editors/neovim'"));
         assert!(!s.contains("--oneshot") && !s.contains("depclean"));
         assert_eq!(install_args(&p).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn profile_switch() {
+        let mut p = plan();
+        p.profile = Some("default/linux/amd64/23.0/desktop/plasma".into());
+        p.update_world = true;
+        let s = script(&p, &[], false, false).unwrap();
+        let set = s.find("eselect profile set 'default/linux/amd64/23.0/desktop/plasma'").unwrap();
+        assert!(set < s.find("@world").unwrap(), "the profile changes before the update");
+    }
+
+    #[test]
+    fn moves_old_files() {
+        let mut p = plan();
+        p.legacy = LEGACY_FILES.map(String::from).to_vec();
+        let s = script(&p, &[], false, false).unwrap();
+        let write = s.find("package.use/zz-emberge").unwrap();
+        let remove = s.find("rm -f '/etc/portage/package.use/zz-gentoo-tui'").unwrap();
+        assert!(write < remove, "the new files exist before the old ones go");
+        assert!(s.contains("package.accept_keywords/zz-emberge"));
     }
 
     #[test]

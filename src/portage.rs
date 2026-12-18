@@ -40,7 +40,7 @@ pub struct Flag {
     pub installed: Option<bool>,
     pub desc: String,
     /// Where the value comes from: "profile", "make.conf", "package.use/kde",
-    /// "gentoo-tui", "profile (forced)", "ebuild default", ...
+    /// "emberge", "profile (forced)", "ebuild default", ...
     pub origin: String,
     /// The USE_EXPAND group ("l10n", "python_targets"), empty for plain flags
     #[serde(default)]
@@ -78,6 +78,7 @@ pub struct PkgInfo {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Response {
+    Globals(crate::settings::Globals),
     List {
         arch: String,
         packages: Vec<PkgEntry>,
@@ -152,6 +153,10 @@ impl Bridge {
 
     pub fn info(&self, cp: &str) {
         let _ = self.requests.send(format!("info {cp}"));
+    }
+
+    pub fn globals(&self) {
+        let _ = self.requests.send("globals".into());
     }
 }
 

@@ -6,7 +6,8 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 
 use crate::history::{self, History};
-use crate::app::{bin_status, App, BinStatus, Focus, Mark, Mode, PendingItem, PreviewView};
+use crate::app::{bin_status, App, BinStatus, Focus, Mark, Mode, PendingItem, PreviewView, Section};
+use crate::settings::{self, Source, MAKE_CONF};
 use crate::portage::PkgInfo;
 use crate::runner::Runner;
 use crate::stage::{KW_FILE, USE_FILE};
@@ -36,6 +37,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Pending => draw_pending(f, app),
         Mode::News => draw_news(f, app),
         Mode::Security => draw_security(f, app),
+        Mode::Settings => draw_settings(f, app),
         Mode::Help => draw_help(f),
         Mode::Normal => {}
     }
@@ -338,7 +340,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(match mark {
                     Mark::Staged => Span::styled("changed", yellow().bold()),
                     Mark::Removed => Span::styled("back to the default after applying", yellow()),
-                    Mark::Saved => Span::styled("gentoo-tui", dim()),
+                    Mark::Saved => Span::styled("emberge", dim()),
                     Mark::None => Span::styled(fl.origin.clone(), dim()),
                 });
                 if compile_flags.contains(&fl.name) {
@@ -403,7 +405,11 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let pending = app.pending_items().len();
     let counts = format!(
-        " {}install {} · remove {} · USE {} · keywords {} ",
+        " {}{}install {} · remove {} · USE {} · keywords {} ",
+        match app.settings_changes() {
+            0 => String::new(),
+            n => format!("system {n} · "),
+        },
         if app.update_world { "update · " } else { "" },
         app.queue.len(),
         app.remove.len(),
@@ -416,6 +422,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         (Mode::Running(_), _) => (" EMERGE ", Color::Magenta),
         (Mode::News, _) => (" NEWS ", Color::Magenta),
         (Mode::Security, _) => (" SECURITY ", Color::Red),
+        (Mode::Settings, _) => (" SETTINGS ", Color::Blue),
         (_, Focus::Search) => (" SEARCH ", Color::Cyan),
         (_, Focus::List) => (" LIST ", Color::Green),
         (_, Focus::Flags) => (" FLAGS ", Color::Yellow),
@@ -426,6 +433,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         let hint = match app.focus {
             _ if matches!(app.mode, Mode::Pending) => " ↑↓ move · x drop · X drop all · u undo · A apply · Esc close",
             _ if matches!(app.mode, Mode::News) => " ↑↓ choose · PgDn scroll · m mark all read · Esc close",
+            _ if matches!(app.mode, Mode::Settings) => {
+                " ↑↓ choose · Tab switch side · Space set · / filter · r reset · A apply · Esc close"
+            }
             _ if matches!(app.mode, Mode::Security) => " ↑↓ choose · f fix all · r recheck · Esc close",
             Focus::Search => " Enter flags · ↑↓ move · Esc commands",
             Focus::List if pending > 0 => " + install · − remove · Enter flags · c changes · A apply · u undo · ? help",
@@ -510,6 +520,29 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
     let mut lines = Vec::new();
     file_diff(&mut lines, USE_FILE, &plan.use_old, &plan.use_new);
     file_diff(&mut lines, KW_FILE, &plan.kw_old, &plan.kw_new);
+    file_diff(&mut lines, MAKE_CONF, &plan.make_conf_old, &plan.make_conf_new);
+    if !plan.legacy.is_empty() {
+        lines.push(Line::styled(
+            "Also moves the settings in zz-gentoo-tui (emberge's old name) to zz-emberge, unchanged.",
+            dim(),
+        ));
+        lines.push(Line::raw(""));
+    }
+    if let Some(profile) = &plan.profile {
+        lines.push(Line::from(vec![
+            Span::styled("Profile → ", Style::new().bold()),
+            Span::raw(profile.clone()),
+        ]));
+        lines.push(Line::raw(""));
+    }
+    if plan.globals_rebuild() {
+        lines.push(Line::styled(
+            "System-wide settings change, so the whole system is updated with them. \
+             Packages whose flags change no longer match the binhost's builds and compile.",
+            yellow(),
+        ));
+        lines.push(Line::raw(""));
+    }
 
     let mut ok = false;
     match &view.preview {
@@ -861,6 +894,14 @@ fn draw_pending(f: &mut Frame, app: &App) {
         .map(|item| {
             let world = "@world".to_owned();
             let (kind, cp, what) = match item {
+                PendingItem::Profile(p) => ("profile ", p, "eselect profile set, then a whole-system update".to_owned()),
+                PendingItem::Setting(var) => {
+                    let what = match settings::tokens(&app.make_conf, var) {
+                        Some(t) => format!("{var}=\"{}\" in make.conf", t.join(" ")),
+                        None => "back to the profile's value".to_owned(),
+                    };
+                    ("setting ", var, what)
+                }
                 PendingItem::UpdateWorld => ("update  ", &world, "emerge --update --deep --newuse @world".to_owned()),
                 PendingItem::Depclean => ("clean up", &world, "emerge --depclean: remove what nothing needs".to_owned()),
                 PendingItem::Install(cp) => ("install ", cp, String::new()),
@@ -872,7 +913,7 @@ fn draw_pending(f: &mut Frame, app: &App) {
                             .map(|(f, on)| if *on { f.clone() } else { format!("-{f}") })
                             .collect::<Vec<_>>()
                             .join(" "),
-                        None => "gentoo-tui's flags removed".into(),
+                        None => "emberge's flags removed".into(),
                     };
                     ("USE     ", cp, what)
                 }
@@ -910,6 +951,228 @@ fn draw_pending(f: &mut Frame, app: &App) {
     f.render_widget(
         Paragraph::new(Line::styled("x drop · X drop all · u undo · A apply · Esc close", dim())),
         help_area,
+    );
+}
+
+/// What changing a section does, shown above its options
+fn section_note(name: &str) -> &'static str {
+    match name {
+        "USE" => "Global USE flags apply to every package that has them. The binhost builds with the profile's \
+                  flags: each change here makes the packages using that flag compile.",
+        "VIDEO_CARDS" => "The profile's list covers the common graphics cards. Trimming it to yours saves little \
+                          and makes mesa and the drivers compile; add a card only if yours is missing.",
+        "INPUT_DEVICES" => "libinput handles nearly every keyboard, mouse and touchpad.",
+        "L10N" => "Which translations packages install. Packages with an l10n flag per language compile when \
+                   this differs from the binhost's (empty) setting.",
+        "FEATURES" => "How Portage works. Turning getbinpkg off means compiling everything.",
+        "ACCEPT_KEYWORDS" => "Testing for every package: newer versions, more breakage, and most of the system \
+                              compiles, since the binhost builds stable. Prefer per-package testing (t).",
+        _ => "",
+    }
+}
+
+fn draw_settings(f: &mut Frame, app: &mut App) {
+    let area = centered(f.area(), 92, 90);
+    f.render_widget(Clear, area);
+    let outer = block(" System settings ".into(), true);
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let Some(globals) = app.globals.clone() else {
+        f.render_widget(
+            Paragraph::new(Line::styled("Asking Portage for the profile and make.conf…", Style::new().fg(Color::Cyan))),
+            inner,
+        );
+        return;
+    };
+    let [left, right] = Layout::horizontal([Constraint::Length(26), Constraint::Min(20)]).areas(inner);
+
+    // Sections, with how many changes each has
+    let sections = app.sections();
+    let changed: Vec<String> = app
+        .pending_items()
+        .into_iter()
+        .filter_map(|i| match i {
+            PendingItem::Setting(v) => Some(v),
+            PendingItem::Profile(_) => Some("profile".into()),
+            _ => None,
+        })
+        .collect();
+    let section_name = |s: &Section| match s {
+        Section::Profile => "profile".to_owned(),
+        Section::Var(v) => globals.variables[*v].name.clone(),
+        Section::Jobs => "MAKEOPTS".to_owned(),
+    };
+    let rows: Vec<ListItem> = sections
+        .iter()
+        .map(|s| {
+            let name = section_name(s);
+            let label = match s {
+                Section::Profile => "Profile".to_owned(),
+                Section::Jobs => "Build jobs".to_owned(),
+                Section::Var(_) => name.clone(),
+            };
+            let mark = if changed.contains(&name) { Span::styled("● ", yellow()) } else { Span::raw("  ") };
+            ListItem::new(Line::from(vec![mark, Span::raw(label)]))
+        })
+        .collect();
+    let in_options = app.settings_view.in_options;
+    let mut state = ListState::default().with_selected(Some(app.settings_view.section.min(sections.len() - 1)));
+    f.render_stateful_widget(
+        List::new(rows)
+            .block(Block::new().borders(ratatui::widgets::Borders::RIGHT).border_style(dim()))
+            .highlight_style(if in_options { Style::new().bold() } else { Style::new().reversed() }),
+        left,
+        &mut state,
+    );
+
+    let section = app.current_section();
+    let [head, list_area] = Layout::vertical([Constraint::Length(4), Constraint::Min(1)]).areas(right);
+    let padded = |r: Rect| Rect { x: r.x + 1, width: r.width.saturating_sub(1), ..r };
+    let (title, note) = match section {
+        Section::Profile => (
+            format!("Profile: {}", globals.current_profile),
+            "The profile sets the defaults for everything else. Switching between desktop flavours \
+             (plasma, gnome, systemd or not) rebuilds much of the system."
+                .to_owned(),
+        ),
+        Section::Var(v) => {
+            let var = &globals.variables[v];
+            let value = var.effective(&app.make_conf).join(" ");
+            (
+                format!("{} = {}", var.name, if value.is_empty() { "(empty)".into() } else { value }),
+                section_note(&var.name).to_owned(),
+            )
+        }
+        Section::Jobs => ("Build jobs (MAKEOPTS -j)".to_owned(), String::new()),
+    };
+    let filter = &app.settings_view.filter;
+    let filter_line = if app.settings_view.typing || !filter.is_empty() {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::new().fg(Color::Cyan)),
+            Span::raw(filter.clone()),
+            Span::styled(if app.settings_view.typing { "█" } else { "" }, Style::new().fg(Color::Cyan)),
+        ])
+    } else {
+        Line::styled("/ filters · Space switches · r goes back to the profile's value", dim())
+    };
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::styled(title, Style::new().bold()),
+            Line::styled(note, dim()),
+            filter_line,
+        ])
+        .wrap(Wrap { trim: true }),
+        padded(head),
+    );
+
+    if section == Section::Jobs {
+        let jobs = settings::jobs(&app.make_conf);
+        let saved = settings::jobs(&app.make_conf_saved);
+        let suggested = settings::suggested_jobs(globals.cpus, globals.memory_gib);
+        let mut lines = vec![
+            Line::from(vec![
+                Span::raw("Jobs: "),
+                Span::styled(jobs.map_or("not set".into(), |j| format!("-j{j}")), Style::new().bold()),
+                Span::styled(
+                    if jobs != saved { format!("   (was {})", saved.map_or("not set".into(), |j| format!("-j{j}"))) } else { String::new() },
+                    yellow(),
+                ),
+            ]),
+            Line::styled("+ and - change it", dim()),
+            Line::raw(""),
+            Line::raw(format!(
+                "This machine: {} CPU threads, {} GiB of memory. Suggested: -j{suggested} \
+                 (a job per 2 GiB, as big C++ builds need it, at most one per thread).",
+                globals.cpus, globals.memory_gib
+            )),
+            Line::styled(
+                "Only compiles use it, so it changes no package: no update is needed for it alone.",
+                dim(),
+            ),
+        ];
+        if jobs.is_some_and(|j| j > suggested) {
+            lines.push(Line::styled(
+                "More jobs than memory allows can make large builds (firefox, qtwebengine) run out of memory.",
+                yellow(),
+            ));
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), padded(list_area));
+        return;
+    }
+
+    let items = app.section_items();
+    let width = list_area.width as usize;
+    let rows: Vec<ListItem> = match section {
+        Section::Profile => {
+            let target = app.profile_target().unwrap_or("").to_owned();
+            items
+                .iter()
+                .map(|&i| {
+                    let p = &globals.profiles[i];
+                    let mark = if p.name == target && p.name != globals.current_profile {
+                        Span::styled("→ ", yellow().bold())
+                    } else if p.name == globals.current_profile {
+                        Span::styled("● ", green())
+                    } else {
+                        Span::raw("  ")
+                    };
+                    let status = if p.status == "stable" { dim() } else { Style::new().fg(Color::Red) };
+                    ListItem::new(Line::from(vec![
+                        mark,
+                        Span::raw(p.name.clone()),
+                        Span::styled(format!("  {}", p.status), status),
+                    ]))
+                })
+                .collect()
+        }
+        Section::Var(v) => {
+            let var = &globals.variables[v];
+            let name_width = items.iter().map(|&i| var.options[i].name.len()).max().unwrap_or(0).min(28);
+            items
+                .iter()
+                .map(|&i| {
+                    let opt = &var.options[i];
+                    let (on, source) = var.state(&app.make_conf, &opt.name);
+                    let (was, _) = var.state(&app.make_conf_saved, &opt.name);
+                    let check = if on { "[x] " } else { "[ ] " };
+                    let check_style = match source {
+                        Source::Forced | Source::Masked => dim(),
+                        _ if on != was => yellow().bold(),
+                        _ if on => green(),
+                        _ => Style::new(),
+                    };
+                    let origin = match source {
+                        Source::Profile => "profile",
+                        Source::MakeConf => "make.conf",
+                        Source::Forced => "forced",
+                        Source::Masked => "masked",
+                    };
+                    let origin = if on != was { "changed".to_owned() } else { origin.to_owned() };
+                    let used = 4 + name_width + 2 + 12;
+                    let desc: String = opt.desc.chars().take(width.saturating_sub(used)).collect();
+                    ListItem::new(Line::from(vec![
+                        Span::styled(check, check_style),
+                        Span::styled(format!("{:<name_width$}  ", opt.name), Style::new().bold()),
+                        Span::styled(format!("{origin:<10}  "), if on != was { yellow() } else { dim() }),
+                        Span::styled(desc, dim()),
+                    ]))
+                })
+                .collect()
+        }
+        Section::Jobs => Vec::new(),
+    };
+    if rows.is_empty() {
+        f.render_widget(Paragraph::new(Line::styled("Nothing matches the filter", dim())), padded(list_area));
+        return;
+    }
+    let view = &mut app.settings_view;
+    if view.options.selected().is_none_or(|s| s >= rows.len()) {
+        view.options.select(Some(0));
+    }
+    f.render_stateful_widget(
+        List::new(rows).highlight_style(if in_options { Style::new().reversed() } else { Style::new() }),
+        padded(list_area),
+        &mut view.options,
     );
 }
 
@@ -1074,6 +1337,7 @@ fn draw_help(f: &mut Frame) {
         key("U", "update the whole system (emerge -uDN @world), with a preview"),
         key("D", "clean up: remove every package nothing needs (emerge --depclean)"),
         key("N", "read Gentoo's news items (m marks them all read)"),
+        key("G", "system-wide settings: profile, global USE, VIDEO_CARDS, L10N, jobs..."),
         key("S", "security advisories (GLSA) that affect this system; f fixes them"),
         key("t", "accept (or stop accepting) testing versions"),
         key("b", "set the flags to the nearest binary build"),
@@ -1081,7 +1345,7 @@ fn draw_help(f: &mut Frame) {
         Line::raw(""),
         bold("USE flags"),
         key("Space  Enter", "switch the flag for this package"),
-        key("d", "drop gentoo-tui's setting for the flag"),
+        key("d", "drop emberge's setting for the flag"),
         key("o", "only this one on in its group (l10n_*, python_targets_*, ...)"),
         key("*", "switch the whole group on or off"),
         key("Esc  Tab", "back to the package list"),
@@ -1098,7 +1362,7 @@ fn draw_help(f: &mut Frame) {
         key("⚙", "this flag's setting is why the package compiles"),
         key("≠ installed", "the installed copy was built with the other setting"),
         Line::raw(""),
-        Line::styled(format!("gentoo-tui writes only {USE_FILE} and {KW_FILE}."), dim()),
+        Line::styled(format!("emberge writes only {USE_FILE} and {KW_FILE}."), dim()),
         Line::styled("Press any key to close.", dim()),
     ];
     f.render_widget(Clear, area);

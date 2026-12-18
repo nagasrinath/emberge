@@ -1,4 +1,4 @@
-"""Portage bridge for gentoo-tui.
+"""Portage bridge for emberge.
 
 Reads one request per line on stdin and answers each with one JSON object on
 a line of its own:
@@ -6,6 +6,8 @@ a line of its own:
     list        every package in the enabled repositories, and which are installed
     info CP     versions, masks, USE flags (with where each value comes from),
                 and the binary packages available for it
+    globals     the profiles to choose from, and the system-wide settings
+                emberge edits in make.conf, with the profile's defaults
 
 Portage itself answers, so masks, keywords and USE flags mean exactly what
 emerge thinks they mean.
@@ -15,7 +17,8 @@ import json
 import os
 import sys
 
-OWN_FILE = "zz-gentoo-tui"
+# zz-gentoo-tui: the project's first name
+OWN_FILES = ("zz-emberge", "zz-gentoo-tui")
 
 
 def read_desc(path, prefix, descs):
@@ -178,7 +181,7 @@ def main():
             return "profile (masked)"
         if name in user:
             label = user[name]
-            return "gentoo-tui" if label.endswith(OWN_FILE) else label
+            return "emberge" if label.endswith(OWN_FILES) else label
         if layer_value(settings.configdict["conf"], name) == enabled:
             return "make.conf"
         if layer_value(settings.configdict["defaults"], name) == enabled:
@@ -371,6 +374,109 @@ def main():
             "bin_alternative": alternative,
         }
 
+    def incremental(value):
+        """Applies an incremental variable's tokens: -* clears, -x removes"""
+        result = []
+        for token in value.split() if isinstance(value, str) else (value or []):
+            if token == "-*":
+                result = []
+            elif token.startswith("-"):
+                result = [t for t in result if t != token[1:]]
+            elif token not in result:
+                result.append(token)
+        return result
+
+    def desc_options(name):
+        """name.desc in profiles/desc: [(value, description)]"""
+        descs = {}
+        read_desc(os.path.join(portdb.getRepositoryPath("gentoo") or "", "profiles", "desc", name + ".desc"), "", descs)
+        return sorted(descs.items())
+
+    def globals_():
+        repo = portdb.getRepositoryPath("gentoo") or ""
+        profiles_dir = os.path.join(repo, "profiles")
+        arch = settings.get("ARCH", "amd64")
+        profiles = []
+        try:
+            with open(os.path.join(profiles_dir, "profiles.desc"), encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3 and not parts[0].startswith("#") and parts[0] == arch:
+                        profiles.append({"name": parts[1], "status": parts[2]})
+        except OSError:
+            pass
+        target = os.path.realpath(os.path.join(portage_dir, "make.profile"))
+        current = os.path.relpath(target, os.path.realpath(profiles_dir))
+
+        defaults = settings.configdict["defaults"]
+        conf = settings.configdict["conf"]
+        variables = []
+
+        plain = [f for f in global_desc if not any(f.startswith(p) for p in expand) and "_" not in f[:1]]
+        use_defaults = [t for t in incremental(defaults.get("USE")) if not any(t.startswith(p) for p in expand)]
+        names = sorted(set(plain) | {t.lstrip("-") for t in (conf.get("USE") or "").split() if t != "-*"})
+        variables.append({
+            "name": "USE",
+            "options": [{"name": n, "desc": global_desc.get(n, "")} for n in names],
+            "defaults": use_defaults,
+            "forced": sorted(f for f in settings.useforce if f in names),
+            "masked": sorted(f for f in settings.usemask if f in names),
+        })
+        # Portage's "defaults" layer keeps only the last profile's value of a
+        # USE_EXPAND variable, but the profiles stack them (default/linux has
+        # VIDEO_CARDS="dummy fbdev", arch/amd64 adds the cards): stack them here
+        from portage.util import getconfig
+
+        stacked = {}
+        for profile in settings.profiles:
+            values = getconfig(os.path.join(profile, "make.defaults"), tolerant=True, expand=False) or {}
+            for var in ("VIDEO_CARDS", "INPUT_DEVICES", "L10N"):
+                if var in values:
+                    stacked[var] = incremental(stacked.get(var, []) + values[var].split())
+        for var in ("VIDEO_CARDS", "INPUT_DEVICES", "L10N"):
+            prefix = var.lower() + "_"
+            variables.append({
+                "name": var,
+                "options": [{"name": n, "desc": d} for n, d in desc_options(var.lower())],
+                "defaults": stacked.get(var, []),
+                "forced": sorted(f[len(prefix):] for f in settings.useforce if f.startswith(prefix)),
+                "masked": sorted(f[len(prefix):] for f in settings.usemask if f.startswith(prefix)),
+            })
+        features = {
+            "getbinpkg": "Download binary packages from the binhost when their USE flags match",
+            "binpkg-request-signature": "Accept only signed binary packages",
+            "parallel-install": "Merge several packages at once",
+            "buildpkg": "Keep a binary package of everything compiled here",
+            "ccache": "Cache compiler output (needs dev-util/ccache and CCACHE_DIR)",
+            "split-log": "Keep each package's build log in its own file",
+        }
+        variables.append({
+            "name": "FEATURES",
+            "options": [{"name": n, "desc": d} for n, d in features.items()],
+            "defaults": [f for f in incremental(defaults.get("FEATURES")) if f in features],
+            "forced": [],
+            "masked": [],
+        })
+        variables.append({
+            "name": "ACCEPT_KEYWORDS",
+            "options": [{"name": "~" + arch, "desc": "Use testing versions of every package (newer, less tested; most compile)"}],
+            "defaults": incremental(defaults.get("ACCEPT_KEYWORDS")),
+            "forced": [],
+            "masked": [],
+        })
+        try:
+            memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        except (ValueError, OSError):
+            memory = 0
+        return {
+            "kind": "globals",
+            "profiles": profiles,
+            "current_profile": current,
+            "variables": variables,
+            "cpus": os.cpu_count() or 1,
+            "memory_gib": memory // 2**30,
+        }
+
     for line in sys.stdin:
         request = line.strip()
         if not request:
@@ -381,6 +487,8 @@ def main():
                 answer = list_packages()
             elif command == "info":
                 answer = info(arg)
+            elif command == "globals":
+                answer = globals_()
             else:
                 raise ValueError(f"unknown request {command!r}")
         except Exception as e:

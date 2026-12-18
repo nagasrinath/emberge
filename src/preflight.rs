@@ -1,7 +1,7 @@
 //! The preview before applying: what emerge would do with the staged changes.
 //!
 //! emerge --pretend runs as the user against a private copy of the
-//! configuration: /etc/portage is linked entry by entry, and gentoo-tui's two
+//! configuration: /etc/portage is linked entry by entry, and emberge's two
 //! files are replaced by the staged versions. Nothing on the system changes.
 
 use std::fs;
@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 
 use crate::stage::{self, Plan};
 
-const OWN_FILE: &str = "zz-gentoo-tui";
+const OWN_FILE: &str = "zz-emberge";
+/// The project's first name: its files are replaced by the staged ones
+const LEGACY_FILE: &str = "zz-gentoo-tui";
 
 /// One line of emerge's plan: "[binary  N    ] cat/pkg-1.0::gentoo  USE=..."
 #[derive(Debug, Clone, PartialEq)]
@@ -230,7 +232,7 @@ fn parse_entry(line: &str) -> Option<Entry> {
     })
 }
 
-/// Links every entry of `from` into `to`, except gentoo-tui's own file
+/// Links every entry of `from` into `to`, except emberge's own file
 fn link_entries(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
     if from.is_file() {
@@ -239,7 +241,7 @@ fn link_entries(from: &Path, to: &Path) -> Result<()> {
     }
     if let Ok(entries) = fs::read_dir(from) {
         for entry in entries.flatten() {
-            if entry.file_name() != OWN_FILE {
+            if entry.file_name() != OWN_FILE && entry.file_name() != LEGACY_FILE {
                 symlink(entry.path(), to.join(entry.file_name()))?;
             }
         }
@@ -263,7 +265,22 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
         match name.to_str() {
             Some("package.use") | Some("package.accept_keywords") => link_entries(&path, &portage.join(&name))?,
             // A relative link would point nowhere from the copy
-            Some("make.profile") => symlink(fs::canonicalize(&path)?, portage.join(&name))?,
+            Some("make.profile") => {
+                let current = fs::canonicalize(&path)?;
+                let target = match &plan.profile {
+                    // .../profiles/<current> -> .../profiles/<new>
+                    Some(new) => {
+                        let text = current.to_string_lossy();
+                        let base = text.find("/profiles/").map(|i| &text[..i + "/profiles/".len()]);
+                        base.map(|b| Path::new(b).join(new)).context("the profile is not in a repository's profiles directory")?
+                    }
+                    None => current,
+                };
+                symlink(target, portage.join(&name))?
+            }
+            Some("make.conf") if plan.make_conf_old != plan.make_conf_new => {
+                fs::write(portage.join(&name), &plan.make_conf_new)?
+            }
             _ => symlink(&path, portage.join(&name))?,
         }
     }

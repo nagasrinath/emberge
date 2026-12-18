@@ -1,10 +1,12 @@
 [package]
-name = "gentoo-tui"
+name = "emberge"
 version = "0.1.0"
 edition = "2021"
 description = "A terminal interface for finding, configuring and installing Gentoo packages"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/nagasrinath/emberge"
+homepage = "https://github.com/nagasrinath/emberge"
 keywords = ["gentoo", "portage", "tui", "emerge", "package-manager"]
 categories = ["command-line-utilities"]
 

@@ -5,6 +5,7 @@ mod portage;
 mod preflight;
 mod runner;
 mod security;
+mod settings;
 mod stage;
 mod ui;
 
@@ -13,17 +14,17 @@ use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 
 const USAGE: &str = "\
-gentoo-tui - find, configure and install Gentoo packages
+emberge - find, configure and install Gentoo packages
 
-Usage: gentoo-tui
+Usage: emberge
 
 Search the package tree, see each package's versions, masks and USE flags,
 queue packages, switch USE flags and testing keywords, then apply: a preview
 shows what emerge would do (prebuilt or compiled), and emerge runs in a pane.
 
 Files written (only these):
-  /etc/portage/package.use/zz-gentoo-tui
-  /etc/portage/package.accept_keywords/zz-gentoo-tui
+  /etc/portage/package.use/zz-emberge
+  /etc/portage/package.accept_keywords/zz-emberge
 
 Run it as your user: sudo or doas is used only to write the files and run emerge.
 Press ? inside for the keys.";

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::history::History;
 use crate::news::{self, NewsItem};
 use crate::security::{self, Advisory};
+use crate::settings::{self, Globals};
 use crate::portage::{Bridge, Flag, PkgEntry, PkgInfo, Response};
 use crate::preflight::{self, Preview};
 use crate::runner::Runner;
@@ -46,8 +47,33 @@ pub enum Mode {
     Pending,
     News,
     Security,
+    Settings,
     Help,
 }
+
+/// The parts of the settings screen
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Section {
+    Profile,
+    /// Index into Globals::variables
+    Var(usize),
+    Jobs,
+}
+
+/// Where the settings screen is
+#[derive(Default)]
+pub struct SettingsView {
+    pub section: usize,
+    /// In the options (else in the section list)
+    pub in_options: bool,
+    pub options: ListState,
+    pub filter: String,
+    /// Typing into the filter
+    pub typing: bool,
+}
+
+/// The variables of make.conf emberge edits, besides MAKEOPTS
+const MANAGED: [&str; 7] = ["USE", "VIDEO_CARDS", "INPUT_DEVICES", "L10N", "FEATURES", "ACCEPT_KEYWORDS", "MAKEOPTS"];
 
 pub struct PreviewView {
     pub plan: Plan,
@@ -60,7 +86,9 @@ pub struct PreviewView {
 impl PreviewView {
     /// Whether applying would change anything (once the preview is known)
     pub fn has_work(&self) -> bool {
-        let files = self.plan.use_old != self.plan.use_new || self.plan.kw_old != self.plan.kw_new;
+        let files = self.plan.use_old != self.plan.use_new
+            || self.plan.kw_old != self.plan.kw_new
+            || self.plan.globals_change();
         match &self.preview {
             Some(p) => files || !p.entries.is_empty() || !p.removable.is_empty() || !p.cleanup.is_empty(),
             None => true,
@@ -73,11 +101,11 @@ impl PreviewView {
 pub enum Mark {
     /// What Portage does now (see Flag::origin)
     None,
-    /// Set in gentoo-tui's file, unchanged
+    /// Set in emberge's file, unchanged
     Saved,
     /// Changed here, not yet applied
     Staged,
-    /// gentoo-tui's setting is removed when applied
+    /// emberge's setting is removed when applied
     Removed,
 }
 
@@ -94,6 +122,9 @@ pub enum BinStatus {
 
 /// One staged change, as listed in the pending panel
 pub enum PendingItem {
+    Profile(String),
+    /// A make.conf variable
+    Setting(String),
     UpdateWorld,
     Depclean,
     Install(String),
@@ -109,6 +140,8 @@ struct Snapshot {
     remove: BTreeSet<String>,
     update_world: bool,
     depclean: bool,
+    make_conf: String,
+    profile_new: Option<String>,
 }
 
 /// Where things were drawn, for the mouse
@@ -130,7 +163,7 @@ fn cache_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("gentoo-tui").join("packages.json"))
+    Some(base.join("emberge").join("packages.json"))
 }
 
 fn load_cache() -> Option<ListCache> {
@@ -194,6 +227,16 @@ pub struct App {
     pub sec_scroll: u16,
     /// Past compile times, read when something is applied
     pub build_times: Option<History>,
+    /// The system-wide settings, asked for when the settings screen opens
+    pub globals: Option<Globals>,
+    globals_asked: bool,
+    /// make.conf as on disk, and with the staged changes
+    pub make_conf_saved: String,
+    pub make_conf: String,
+    pub profile_new: Option<String>,
+    pub settings_view: SettingsView,
+    /// The running apply changes make.conf or the profile
+    applying_globals: bool,
     pub areas: Areas,
     pub pending_sel: usize,
     pub message: String,
@@ -300,6 +343,13 @@ impl App {
             sec_sel: 0,
             sec_scroll: 0,
             build_times: None,
+            globals: None,
+            globals_asked: false,
+            make_conf_saved: String::new(),
+            make_conf: String::new(),
+            profile_new: None,
+            settings_view: SettingsView::default(),
+            applying_globals: false,
             areas: Areas::default(),
             pending_sel: 0,
             message: String::new(),
@@ -318,7 +368,222 @@ impl App {
             app.refilter(None);
         }
         app.check_security();
+        app.make_conf_saved = std::fs::read_to_string(settings::MAKE_CONF).unwrap_or_default();
+        app.make_conf = app.make_conf_saved.clone();
+        if !stage::legacy_present().is_empty() {
+            app.message = "Your zz-gentoo-tui settings are read as before; the next apply moves them to zz-emberge".into();
+        }
         app
+    }
+
+    /// The sections of the settings screen, in order
+    pub fn sections(&self) -> Vec<Section> {
+        let mut out = vec![Section::Profile];
+        if let Some(g) = &self.globals {
+            out.extend((0..g.variables.len()).map(Section::Var));
+        }
+        out.push(Section::Jobs);
+        out
+    }
+
+    pub fn current_section(&self) -> Section {
+        let sections = self.sections();
+        sections[self.settings_view.section.min(sections.len() - 1)]
+    }
+
+    /// The indexes of the options shown in the current section (filtered)
+    pub fn section_items(&self) -> Vec<usize> {
+        let Some(g) = &self.globals else { return Vec::new() };
+        let filter = self.settings_view.filter.to_lowercase();
+        let hit = |name: &str, desc: &str| {
+            filter.is_empty() || name.to_lowercase().contains(&filter) || desc.to_lowercase().contains(&filter)
+        };
+        match self.current_section() {
+            Section::Profile => (0..g.profiles.len()).filter(|&i| hit(&g.profiles[i].name, "")).collect(),
+            Section::Var(v) => {
+                let var = &g.variables[v];
+                (0..var.options.len()).filter(|&i| hit(&var.options[i].name, &var.options[i].desc)).collect()
+            }
+            Section::Jobs => Vec::new(),
+        }
+    }
+
+    /// The profile in effect after apply
+    pub fn profile_target(&self) -> Option<&str> {
+        self.profile_new
+            .as_deref()
+            .or(self.globals.as_ref().map(|g| g.current_profile.as_str()))
+    }
+
+    /// How many make.conf variables and profile changes are staged
+    pub fn settings_changes(&self) -> usize {
+        self.pending_items()
+            .iter()
+            .filter(|i| matches!(i, PendingItem::Setting(_) | PendingItem::Profile(_)))
+            .count()
+    }
+
+    /// Puts make.conf back byte for byte when no managed variable differs
+    fn tidy_make_conf(&mut self) {
+        let same = MANAGED
+            .iter()
+            .all(|v| settings::tokens(&self.make_conf, v) == settings::tokens(&self.make_conf_saved, v));
+        if same {
+            self.make_conf = self.make_conf_saved.clone();
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if !self.globals_asked {
+            self.bridge.globals();
+            self.globals_asked = true;
+        }
+        self.mode = Mode::Settings;
+    }
+
+    fn settings_toggle(&mut self) {
+        let Some(g) = &self.globals else { return };
+        let items = self.section_items();
+        let Some(&index) = self.settings_view.options.selected().and_then(|i| items.get(i)) else { return };
+        match self.current_section() {
+            Section::Profile => {
+                let name = g.profiles[index].name.clone();
+                let current = g.current_profile.clone();
+                self.checkpoint();
+                self.profile_new = (name != current).then(|| name.clone());
+                self.message = if name == current {
+                    "Staying on the current profile".into()
+                } else {
+                    format!("Profile {name} staged: A previews the whole-system update it needs")
+                };
+            }
+            Section::Var(v) => {
+                let var = g.variables[v].clone();
+                let opt = var.options[index].name.clone();
+                let (on, source) = var.state(&self.make_conf, &opt);
+                match source {
+                    settings::Source::Forced => self.message = format!("{opt} is forced on by the profile"),
+                    settings::Source::Masked => self.message = format!("{opt} is masked by the profile"),
+                    _ => {
+                        self.checkpoint();
+                        self.make_conf = var.toggle(&self.make_conf, &opt);
+                        self.tidy_make_conf();
+                        self.message = format!(
+                            "{} {opt} {}: A shows what it rebuilds",
+                            var.name,
+                            if on { "off" } else { "on" }
+                        );
+                    }
+                }
+            }
+            Section::Jobs => {}
+        }
+    }
+
+    fn settings_jobs(&mut self, delta: i64) {
+        let now = settings::jobs(&self.make_conf).unwrap_or(1) as i64;
+        let cpus = self.globals.as_ref().map_or(64, |g| g.cpus) as i64;
+        let new = (now + delta).clamp(1, cpus.max(1)) as u64;
+        if new as i64 != now {
+            self.checkpoint();
+            self.make_conf = settings::set_jobs(&self.make_conf, new);
+            self.tidy_make_conf();
+        }
+    }
+
+    fn settings_reset(&mut self) {
+        match self.current_section() {
+            Section::Profile => {
+                if self.profile_new.is_some() {
+                    self.checkpoint();
+                    self.profile_new = None;
+                }
+            }
+            Section::Var(v) => {
+                let Some(g) = &self.globals else { return };
+                let var = g.variables[v].clone();
+                self.checkpoint();
+                self.make_conf = var.reset(&self.make_conf);
+                self.tidy_make_conf();
+                self.message = format!("{} back to the profile's value", var.name);
+            }
+            Section::Jobs => {}
+        }
+    }
+
+    fn key_settings(&mut self, key: KeyEvent) {
+        let view = &mut self.settings_view;
+        if view.typing {
+            match key.code {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => view.filter.push(c),
+                KeyCode::Backspace => {
+                    view.filter.pop();
+                }
+                KeyCode::Esc => {
+                    view.filter.clear();
+                    view.typing = false;
+                }
+                KeyCode::Enter | KeyCode::Down | KeyCode::Tab => view.typing = false,
+                _ => {}
+            }
+            view.options.select(Some(0));
+            return;
+        }
+        let sections = self.sections().len();
+        let items = self.section_items().len();
+        let view = &mut self.settings_view;
+        let move_option = |view: &mut SettingsView, delta: i64| {
+            let at = view.options.selected().unwrap_or(0) as i64;
+            view.options.select(Some((at + delta).clamp(0, items.saturating_sub(1) as i64) as usize));
+        };
+        match key.code {
+            KeyCode::Esc if !view.filter.is_empty() => view.filter.clear(),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('G') => self.mode = Mode::Normal,
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if !view.in_options => {
+                view.in_options = true;
+                if view.options.selected().is_none() {
+                    view.options.select(Some(0));
+                }
+            }
+            KeyCode::Tab | KeyCode::Left | KeyCode::Char('h') => view.in_options = false,
+            KeyCode::Up | KeyCode::Char('k') if !view.in_options => {
+                view.section = view.section.saturating_sub(1);
+                view.filter.clear();
+                view.options.select(Some(0));
+            }
+            KeyCode::Down | KeyCode::Char('j') if !view.in_options => {
+                view.section = (view.section + 1).min(sections - 1);
+                view.filter.clear();
+                view.options.select(Some(0));
+            }
+            KeyCode::Up | KeyCode::Char('k') => move_option(view, -1),
+            KeyCode::Down | KeyCode::Char('j') => move_option(view, 1),
+            KeyCode::PageUp => move_option(view, -10),
+            KeyCode::PageDown => move_option(view, 10),
+            KeyCode::Char('/') => {
+                view.in_options = true;
+                view.typing = true;
+                view.filter.clear();
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.settings_jobs(1),
+            KeyCode::Char('-') => self.settings_jobs(-1),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if view.in_options {
+                    self.settings_toggle();
+                } else {
+                    view.in_options = true;
+                    view.options.select(Some(0));
+                }
+            }
+            KeyCode::Char('r') => self.settings_reset(),
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('c') => {
+                self.pending_sel = 0;
+                self.mode = Mode::Pending;
+            }
+            KeyCode::Char('A') => self.open_apply(),
+            _ => {}
+        }
     }
 
     /// Asks glsa-check, on a thread, which advisories affect the system
@@ -421,6 +686,12 @@ impl App {
                     self.loading = false;
                     self.refreshing = false;
                     self.refilter(keep);
+                }
+                Response::Globals(globals) => {
+                    if self.profile_new.as_deref() == Some(globals.current_profile.as_str()) {
+                        self.profile_new = None;
+                    }
+                    self.globals = Some(globals);
                 }
                 Response::Info(info) => {
                     self.in_flight.remove(&info.cp);
@@ -638,6 +909,8 @@ impl App {
             remove: self.remove.clone(),
             update_world: self.update_world,
             depclean: self.depclean,
+            make_conf: self.make_conf.clone(),
+            profile_new: self.profile_new.clone(),
         });
         if self.history.len() > UNDO_LIMIT {
             self.history.remove(0);
@@ -652,6 +925,8 @@ impl App {
                 self.remove = s.remove;
                 self.update_world = s.update_world;
                 self.depclean = s.depclean;
+                self.make_conf = s.make_conf;
+                self.profile_new = s.profile_new;
                 self.message = "Undone".into();
             }
             None => self.message = "Nothing to undo".into(),
@@ -660,6 +935,15 @@ impl App {
 
     pub fn pending_items(&self) -> Vec<PendingItem> {
         let mut items = Vec::new();
+        if let Some(p) = &self.profile_new {
+            items.push(PendingItem::Profile(p.clone()));
+        }
+        items.extend(
+            MANAGED
+                .iter()
+                .filter(|v| settings::tokens(&self.make_conf, v) != settings::tokens(&self.make_conf_saved, v))
+                .map(|v| PendingItem::Setting(v.to_string())),
+        );
         if self.update_world {
             items.push(PendingItem::UpdateWorld);
         }
@@ -693,6 +977,12 @@ impl App {
     fn drop_pending(&mut self, item: &PendingItem) {
         self.checkpoint();
         match item {
+            PendingItem::Profile(_) => self.profile_new = None,
+            PendingItem::Setting(var) => {
+                let saved = settings::tokens(&self.make_conf_saved, var).map(|t| t.join(" "));
+                self.make_conf = settings::set(&self.make_conf, var, saved.as_deref());
+                self.tidy_make_conf();
+            }
             PendingItem::UpdateWorld => self.update_world = false,
             PendingItem::Depclean => self.depclean = false,
             PendingItem::Install(cp) => {
@@ -739,6 +1029,8 @@ impl App {
             || !self.remove.is_empty()
             || self.update_world
             || self.depclean
+            || self.make_conf != self.make_conf_saved
+            || self.profile_new.is_some()
     }
 
     fn build_plan(&self) -> Plan {
@@ -759,8 +1051,14 @@ impl App {
             install: self.queue.iter().cloned().collect(),
             rebuild,
             remove: self.remove.iter().cloned().collect(),
-            update_world: self.update_world,
+            update_world: self.update_world
+                || self.profile_new.is_some()
+                || settings::needs_update(&self.make_conf_saved, &self.make_conf),
             depclean: self.depclean,
+            make_conf_old: self.make_conf_saved.clone(),
+            make_conf_new: self.make_conf.clone(),
+            profile: self.profile_new.clone(),
+            legacy: stage::legacy_present().into_iter().map(String::from).collect(),
         }
     }
 
@@ -790,6 +1088,7 @@ impl App {
         let Mode::Preview(view) = &self.mode else { return };
         let removable = view.preview.as_ref().map(|p| p.removable.clone()).unwrap_or_default();
         let cleanup = view.preview.as_ref().is_some_and(|p| !p.cleanup.is_empty());
+        self.applying_globals = view.plan.globals_rebuild();
         if !view.has_work() {
             self.close_preview();
             self.message = "Nothing to do".into();
@@ -855,6 +1154,20 @@ impl App {
             self.depclean = false;
             self.history.clear();
         }
+        // make.conf and the profile as they are now
+        self.make_conf_saved = std::fs::read_to_string(settings::MAKE_CONF).unwrap_or_default();
+        if success || self.make_conf == self.make_conf_saved {
+            self.make_conf = self.make_conf_saved.clone();
+        }
+        if self.applying_globals {
+            self.globals = None;
+            self.globals_asked = false;
+            if !success {
+                // The settings may be written while the update stopped: it is still owed
+                self.update_world = true;
+            }
+        }
+        self.applying_globals = false;
         self.news = news::load(&self.repos);
         self.news_sel = self.news_sel.min(self.news.len().saturating_sub(1));
         self.check_security();
@@ -1023,6 +1336,10 @@ impl App {
                 self.key_security(key);
                 return Ok(());
             }
+            Mode::Settings => {
+                self.key_settings(key);
+                return Ok(());
+            }
             Mode::Running(_) | Mode::Normal => {}
         }
         match self.focus {
@@ -1128,6 +1445,10 @@ impl App {
                     self.depclean = true;
                 }
                 self.open_apply();
+                return true;
+            }
+            KeyCode::Char('G') => {
+                self.open_settings();
                 return true;
             }
             KeyCode::Char('S') => {

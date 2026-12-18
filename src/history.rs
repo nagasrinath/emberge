@@ -16,22 +16,34 @@ pub struct History {
 /// Whether `s` is a Gentoo version: 1.2.3b_rc4_p5-r6
 fn is_version(s: &str) -> bool {
     let (main, revision) = match s.rsplit_once("-r") {
-        Some((main, rev)) if !rev.is_empty() && rev.chars().all(|c| c.is_ascii_digit()) => (main, true),
+        Some((main, rev)) if !rev.is_empty() && rev.chars().all(|c| c.is_ascii_digit()) => {
+            (main, true)
+        }
         _ => (s, false),
     };
     if revision && main.contains('-') {
         return false;
     }
     let mut parts = main.split('_');
-    let Some(numbers) = parts.next() else { return false };
-    let numbers = numbers.strip_suffix(|c: char| c.is_ascii_lowercase()).unwrap_or(numbers);
-    if numbers.is_empty() || !numbers.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+    let Some(numbers) = parts.next() else {
+        return false;
+    };
+    let numbers = numbers
+        .strip_suffix(|c: char| c.is_ascii_lowercase())
+        .unwrap_or(numbers);
+    if numbers.is_empty()
+        || !numbers
+            .split('.')
+            .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    {
         return false;
     }
     parts.all(|suffix| {
-        ["alpha", "beta", "pre", "rc", "p"]
-            .iter()
-            .any(|k| suffix.strip_prefix(k).is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())))
+        ["alpha", "beta", "pre", "rc", "p"].iter().any(|k| {
+            suffix
+                .strip_prefix(k)
+                .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+        })
     })
 }
 
@@ -68,8 +80,12 @@ impl History {
         let mut running: HashMap<&str, (u64, bool)> = HashMap::new();
         let mut history = Self::default();
         for line in log.lines() {
-            let Some((time, text)) = line.split_once(':') else { continue };
-            let Ok(time) = time.trim().parse::<u64>() else { continue };
+            let Some((time, text)) = line.split_once(':') else {
+                continue;
+            };
+            let Ok(time) = time.trim().parse::<u64>() else {
+                continue;
+            };
             let text = text.trim();
             if let Some(rest) = text.strip_prefix(">>> emerge (") {
                 if let Some(cpv) = rest.split_once(") ").and_then(|(_, r)| r.split(' ').next()) {
@@ -88,7 +104,11 @@ impl History {
                 if let Some(cpv) = rest.split_once(") ").and_then(|(_, r)| r.split(' ').next()) {
                     if let Some((start, true)) = running.remove(cpv) {
                         if let Some(cp) = cp_of(cpv) {
-                            history.compiles.entry(cp.to_owned()).or_default().push(time.saturating_sub(start));
+                            history
+                                .compiles
+                                .entry(cp.to_owned())
+                                .or_default()
+                                .push(time.saturating_sub(start));
                         }
                     }
                 }
@@ -126,9 +146,18 @@ mod tests {
     #[test]
     fn splits_versions() {
         assert_eq!(cp_of("dev-lang/go-1.27.4"), Some("dev-lang/go"));
-        assert_eq!(cp_of("media-fonts/font-adobe-100dpi-1.0.4-r1"), Some("media-fonts/font-adobe-100dpi"));
-        assert_eq!(cp_of("app-editors/neovim-0.12.6::gentoo"), Some("app-editors/neovim"));
-        assert_eq!(cp_of("dev-lang/python-3.13.2_p1:3.13"), Some("dev-lang/python"));
+        assert_eq!(
+            cp_of("media-fonts/font-adobe-100dpi-1.0.4-r1"),
+            Some("media-fonts/font-adobe-100dpi")
+        );
+        assert_eq!(
+            cp_of("app-editors/neovim-0.12.6::gentoo"),
+            Some("app-editors/neovim")
+        );
+        assert_eq!(
+            cp_of("dev-lang/python-3.13.2_p1:3.13"),
+            Some("dev-lang/python")
+        );
         assert_eq!(cp_of("app-misc/foo-9999"), Some("app-misc/foo"));
         assert_eq!(cp_of("sys-libs/glibc-2.42-r5"), Some("sys-libs/glibc"));
         assert_eq!(cp_of("app-misc/foo"), None);
@@ -145,8 +174,15 @@ mod tests {
 1625:  ::: completed emerge (2 of 2) app-misc/onefetch-2.26.1 to /
 ";
         let h = History::parse(log);
-        assert_eq!(h.estimate("dev-lang/go"), None, "binary installs say nothing about compiling");
-        assert_eq!(h.estimate("app-misc/onefetch"), Some(Duration::from_secs(600)));
+        assert_eq!(
+            h.estimate("dev-lang/go"),
+            None,
+            "binary installs say nothing about compiling"
+        );
+        assert_eq!(
+            h.estimate("app-misc/onefetch"),
+            Some(Duration::from_secs(600))
+        );
         assert_eq!(short(Duration::from_secs(600)), "10m");
         assert_eq!(short(Duration::from_secs(3900)), "1h 05m");
     }

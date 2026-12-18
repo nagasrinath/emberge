@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
@@ -17,11 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::history::History;
 use crate::news::{self, NewsItem};
-use crate::security::{self, Advisory};
-use crate::settings::{self, Globals};
 use crate::portage::{Bridge, Flag, PkgEntry, PkgInfo, Response};
 use crate::preflight::{self, Preview};
 use crate::runner::Runner;
+use crate::security::{self, Advisory};
+use crate::settings::{self, Globals};
 use crate::stage::{self, Overrides, Plan};
 use crate::ui;
 
@@ -73,7 +74,15 @@ pub struct SettingsView {
 }
 
 /// The variables of make.conf emberge edits, besides MAKEOPTS
-const MANAGED: [&str; 7] = ["USE", "VIDEO_CARDS", "INPUT_DEVICES", "L10N", "FEATURES", "ACCEPT_KEYWORDS", "MAKEOPTS"];
+const MANAGED: [&str; 7] = [
+    "USE",
+    "VIDEO_CARDS",
+    "INPUT_DEVICES",
+    "L10N",
+    "FEATURES",
+    "ACCEPT_KEYWORDS",
+    "MAKEOPTS",
+];
 
 pub struct PreviewView {
     pub plan: Plan,
@@ -90,7 +99,9 @@ impl PreviewView {
             || self.plan.kw_old != self.plan.kw_new
             || self.plan.globals_change();
         match &self.preview {
-            Some(p) => files || !p.entries.is_empty() || !p.removable.is_empty() || !p.cleanup.is_empty(),
+            Some(p) => {
+                files || !p.entries.is_empty() || !p.removable.is_empty() || !p.cleanup.is_empty()
+            }
             None => true,
         }
     }
@@ -291,7 +302,12 @@ pub fn bin_status(info: &PkgInfo, on: &BTreeSet<String>) -> BinStatus {
             .filter(|f| !build.contains(f.as_str()))
             .map(|f| format!("+{f}"))
             .collect();
-        diff.extend(build.iter().filter(|f| !on.contains(**f)).map(|f| format!("-{f}")));
+        diff.extend(
+            build
+                .iter()
+                .filter(|f| !on.contains(**f))
+                .map(|f| format!("-{f}")),
+        );
         if diff.is_empty() {
             return BinStatus::Prebuilt;
         }
@@ -393,16 +409,24 @@ impl App {
 
     /// The indexes of the options shown in the current section (filtered)
     pub fn section_items(&self) -> Vec<usize> {
-        let Some(g) = &self.globals else { return Vec::new() };
+        let Some(g) = &self.globals else {
+            return Vec::new();
+        };
         let filter = self.settings_view.filter.to_lowercase();
         let hit = |name: &str, desc: &str| {
-            filter.is_empty() || name.to_lowercase().contains(&filter) || desc.to_lowercase().contains(&filter)
+            filter.is_empty()
+                || name.to_lowercase().contains(&filter)
+                || desc.to_lowercase().contains(&filter)
         };
         match self.current_section() {
-            Section::Profile => (0..g.profiles.len()).filter(|&i| hit(&g.profiles[i].name, "")).collect(),
+            Section::Profile => (0..g.profiles.len())
+                .filter(|&i| hit(&g.profiles[i].name, ""))
+                .collect(),
             Section::Var(v) => {
                 let var = &g.variables[v];
-                (0..var.options.len()).filter(|&i| hit(&var.options[i].name, &var.options[i].desc)).collect()
+                (0..var.options.len())
+                    .filter(|&i| hit(&var.options[i].name, &var.options[i].desc))
+                    .collect()
             }
             Section::Jobs => Vec::new(),
         }
@@ -425,9 +449,9 @@ impl App {
 
     /// Puts make.conf back byte for byte when no managed variable differs
     fn tidy_make_conf(&mut self) {
-        let same = MANAGED
-            .iter()
-            .all(|v| settings::tokens(&self.make_conf, v) == settings::tokens(&self.make_conf_saved, v));
+        let same = MANAGED.iter().all(|v| {
+            settings::tokens(&self.make_conf, v) == settings::tokens(&self.make_conf_saved, v)
+        });
         if same {
             self.make_conf = self.make_conf_saved.clone();
         }
@@ -444,7 +468,14 @@ impl App {
     fn settings_toggle(&mut self) {
         let Some(g) = &self.globals else { return };
         let items = self.section_items();
-        let Some(&index) = self.settings_view.options.selected().and_then(|i| items.get(i)) else { return };
+        let Some(&index) = self
+            .settings_view
+            .options
+            .selected()
+            .and_then(|i| items.get(i))
+        else {
+            return;
+        };
         match self.current_section() {
             Section::Profile => {
                 let name = g.profiles[index].name.clone();
@@ -462,8 +493,12 @@ impl App {
                 let opt = var.options[index].name.clone();
                 let (on, source) = var.state(&self.make_conf, &opt);
                 match source {
-                    settings::Source::Forced => self.message = format!("{opt} is forced on by the profile"),
-                    settings::Source::Masked => self.message = format!("{opt} is masked by the profile"),
+                    settings::Source::Forced => {
+                        self.message = format!("{opt} is forced on by the profile")
+                    }
+                    settings::Source::Masked => {
+                        self.message = format!("{opt} is masked by the profile")
+                    }
                     _ => {
                         self.checkpoint();
                         self.make_conf = var.toggle(&self.make_conf, &opt);
@@ -515,7 +550,9 @@ impl App {
         let view = &mut self.settings_view;
         if view.typing {
             match key.code {
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => view.filter.push(c),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    view.filter.push(c)
+                }
                 KeyCode::Backspace => {
                     view.filter.pop();
                 }
@@ -534,7 +571,9 @@ impl App {
         let view = &mut self.settings_view;
         let move_option = |view: &mut SettingsView, delta: i64| {
             let at = view.options.selected().unwrap_or(0) as i64;
-            view.options.select(Some((at + delta).clamp(0, items.saturating_sub(1) as i64) as usize));
+            view.options.select(Some(
+                (at + delta).clamp(0, items.saturating_sub(1) as i64) as usize
+            ));
         };
         match key.code {
             KeyCode::Esc if !view.filter.is_empty() => view.filter.clear(),
@@ -635,7 +674,9 @@ impl App {
     }
 
     fn cp_at(&self, index: usize) -> Option<&str> {
-        self.filtered.get(index).map(|&i| self.packages[i].cp.as_str())
+        self.filtered
+            .get(index)
+            .map(|&i| self.packages[i].cp.as_str())
     }
 
     fn is_installed(&self, cp: &str) -> bool {
@@ -645,7 +686,10 @@ impl App {
     }
 
     fn request(&mut self, cp: &str) -> bool {
-        if self.cache.contains_key(cp) || self.failed.contains_key(cp) || self.in_flight.contains(cp) {
+        if self.cache.contains_key(cp)
+            || self.failed.contains_key(cp)
+            || self.in_flight.contains(cp)
+        {
             return false;
         }
         self.bridge.info(cp);
@@ -664,14 +708,22 @@ impl App {
             Mode::Running(runner) => runner.poll(),
             _ => {}
         }
-        if let Some(result) = self.advisories_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(result) = self
+            .advisories_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
             self.advisories = Some(result);
             self.advisories_rx = None;
             self.sec_sel = self.sec_sel.min(self.affecting().saturating_sub(1));
         }
         while let Ok(response) = self.bridge.responses.try_recv() {
             match response {
-                Response::List { arch, packages, repos } => {
+                Response::List {
+                    arch,
+                    packages,
+                    repos,
+                } => {
                     let keep = self.current_cp().map(str::to_owned);
                     self.arch = arch;
                     self.repos = repos;
@@ -743,7 +795,11 @@ impl App {
         scored.sort_by_key(|&(s, _)| s);
         self.filtered = scored.into_iter().map(|(_, i)| i).collect();
         self.selected = keep
-            .and_then(|cp| self.filtered.iter().position(|&i| self.packages[i].cp == cp))
+            .and_then(|cp| {
+                self.filtered
+                    .iter()
+                    .position(|&i| self.packages[i].cp == cp)
+            })
             .unwrap_or(0);
         self.selection_changed();
     }
@@ -811,12 +867,18 @@ impl App {
     }
 
     fn toggle_flag(&mut self) {
-        let Some((cp, flag)) = self.selected_flag() else { return };
+        let Some((cp, flag)) = self.selected_flag() else {
+            return;
+        };
         if flag.locked() {
             self.message = format!(
                 "{} is {} by the profile; package.use cannot change it",
                 flag.name,
-                if flag.origin.contains("forced") { "forced on" } else { "masked" }
+                if flag.origin.contains("forced") {
+                    "forced on"
+                } else {
+                    "masked"
+                }
             );
             return;
         }
@@ -825,9 +887,15 @@ impl App {
         self.set_flag(&cp, &flag, !now);
         if let Some(info) = self.cache.get(&cp) {
             self.message = match bin_status(info, &self.flags_on(&cp, info, None)) {
-                BinStatus::Prebuilt => format!("{} {}: prebuilt", flag.name, if now { "off" } else { "on" }),
+                BinStatus::Prebuilt => {
+                    format!("{} {}: prebuilt", flag.name, if now { "off" } else { "on" })
+                }
                 BinStatus::Compiles(_) | BinStatus::NoBuild => {
-                    format!("{} {}: {cp} will compile", flag.name, if now { "off" } else { "on" })
+                    format!(
+                        "{} {}: {cp} will compile",
+                        flag.name,
+                        if now { "off" } else { "on" }
+                    )
                 }
                 BinStatus::Unused => String::new(),
             };
@@ -835,8 +903,15 @@ impl App {
     }
 
     fn drop_flag_override(&mut self) {
-        let Some((cp, flag)) = self.selected_flag() else { return };
-        if !self.pending.use_flags.get(&cp).is_some_and(|m| m.contains_key(&flag.name)) {
+        let Some((cp, flag)) = self.selected_flag() else {
+            return;
+        };
+        if !self
+            .pending
+            .use_flags
+            .get(&cp)
+            .is_some_and(|m| m.contains_key(&flag.name))
+        {
             return;
         }
         self.checkpoint();
@@ -850,8 +925,12 @@ impl App {
 
     /// Sets the package's flags to the nearest binary build's
     fn match_binary(&mut self) {
-        let Some(cp) = self.current_cp().map(str::to_owned) else { return };
-        let Some(info) = self.cache.get(&cp).cloned() else { return };
+        let Some(cp) = self.current_cp().map(str::to_owned) else {
+            return;
+        };
+        let Some(info) = self.cache.get(&cp).cloned() else {
+            return;
+        };
         let on = self.flags_on(&cp, &info, None);
         let nearest = info.binaries.iter().min_by_key(|build| {
             let build: BTreeSet<&String> = build.iter().collect();
@@ -941,7 +1020,10 @@ impl App {
         items.extend(
             MANAGED
                 .iter()
-                .filter(|v| settings::tokens(&self.make_conf, v) != settings::tokens(&self.make_conf_saved, v))
+                .filter(|v| {
+                    settings::tokens(&self.make_conf, v)
+                        != settings::tokens(&self.make_conf_saved, v)
+                })
                 .map(|v| PendingItem::Setting(v.to_string())),
         );
         if self.update_world {
@@ -1058,14 +1140,18 @@ impl App {
             make_conf_old: self.make_conf_saved.clone(),
             make_conf_new: self.make_conf.clone(),
             profile: self.profile_new.clone(),
-            legacy: stage::legacy_present().into_iter().map(String::from).collect(),
+            legacy: stage::legacy_present()
+                .into_iter()
+                .map(String::from)
+                .collect(),
         }
     }
 
     /// Shows the preview, worked out on a thread by emerge --pretend
     fn open_apply(&mut self) {
         if !self.has_changes() {
-            self.message = "Nothing to apply: queue packages with +, switch flags with Space".into();
+            self.message =
+                "Nothing to apply: queue packages with +, switch flags with Space".into();
             return;
         }
         let plan = self.build_plan();
@@ -1085,8 +1171,14 @@ impl App {
 
     /// Starts the apply script in a pane
     fn start_run(&mut self) {
-        let Mode::Preview(view) = &self.mode else { return };
-        let removable = view.preview.as_ref().map(|p| p.removable.clone()).unwrap_or_default();
+        let Mode::Preview(view) = &self.mode else {
+            return;
+        };
+        let removable = view
+            .preview
+            .as_ref()
+            .map(|p| p.removable.clone())
+            .unwrap_or_default();
         let cleanup = view.preview.as_ref().is_some_and(|p| !p.cleanup.is_empty());
         self.applying_globals = view.plan.globals_rebuild();
         if !view.has_work() {
@@ -1108,7 +1200,12 @@ impl App {
         self.build_times = History::load().ok();
         let started = stage::privilege_prefix().and_then(|prefix| {
             let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((120, 40));
-            Runner::start(script, prefix, rows.saturating_sub(7).max(5), cols.saturating_sub(2).max(20))
+            Runner::start(
+                script,
+                prefix,
+                rows.saturating_sub(7).max(5),
+                cols.saturating_sub(2).max(20),
+            )
         });
         match started {
             Ok(runner) => self.mode = Mode::Running(Box::new(runner)),
@@ -1181,7 +1278,8 @@ impl App {
         self.message = if success {
             "Applied.".into()
         } else {
-            "Not finished: the changes that were not applied are still pending (c lists them)".into()
+            "Not finished: the changes that were not applied are still pending (c lists them)"
+                .into()
         };
         Ok(())
     }
@@ -1189,16 +1287,25 @@ impl App {
     /// `only`: this flag on and the rest of its group off; otherwise the
     /// whole group to the opposite of this flag's setting
     fn group_set(&mut self, only: bool) {
-        let Some((cp, flag)) = self.selected_flag() else { return };
+        let Some((cp, flag)) = self.selected_flag() else {
+            return;
+        };
         if flag.group.is_empty() {
-            self.message = "o and * work on grouped flags, such as l10n_* or python_targets_*".into();
+            self.message =
+                "o and * work on grouped flags, such as l10n_* or python_targets_*".into();
             return;
         }
-        let Some(info) = self.cache.get(&cp).cloned() else { return };
+        let Some(info) = self.cache.get(&cp).cloned() else {
+            return;
+        };
         let all = !self.flag_state(&cp, &flag).0;
         self.checkpoint();
         let mut changed = 0;
-        for f in info.flags.iter().filter(|f| f.group == flag.group && !f.locked()) {
+        for f in info
+            .flags
+            .iter()
+            .filter(|f| f.group == flag.group && !f.locked())
+        {
             let want = if only { f.name == flag.name } else { all };
             if self.flag_state(&cp, f).0 != want {
                 self.set_flag(&cp, f, want);
@@ -1209,7 +1316,10 @@ impl App {
         self.message = if only {
             format!("Only {} in {group}: {changed} changed", flag.name)
         } else {
-            format!("All of {group} {}: {changed} changed", if all { "on" } else { "off" })
+            format!(
+                "All of {group} {}: {changed} changed",
+                if all { "on" } else { "off" }
+            )
         };
         if flag.group == "l10n" {
             self.message += ". Tip: L10N=\"en\" in make.conf does this for every package";
@@ -1246,7 +1356,8 @@ impl App {
             }
             MouseEventKind::ScrollDown if in_flags => {
                 let at = self.flags.selected().unwrap_or(0);
-                self.flags.select(Some((at + 3).min(flag_count.saturating_sub(1))));
+                self.flags
+                    .select(Some((at + 3).min(flag_count.saturating_sub(1))));
             }
             MouseEventKind::Down(MouseButton::Left) if in_list => {
                 // Row 0 is the border
@@ -1384,7 +1495,11 @@ impl App {
                 self.query.truncate(kept);
                 self.refilter(None);
             }
-            KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.query.push(c);
                 self.refilter(None);
             }
@@ -1466,7 +1581,9 @@ impl App {
                 return true;
             }
             KeyCode::Char('q') if self.has_changes() => {
-                self.message = "Changes not applied yet: A applies them, c shows them, Q quits without them".into();
+                self.message =
+                    "Changes not applied yet: A applies them, c shows them, Q quits without them"
+                        .into();
                 return true;
             }
             KeyCode::Char('q') | KeyCode::Char('Q') => {
@@ -1475,7 +1592,9 @@ impl App {
             }
             _ => {}
         }
-        let Some(cp) = self.current_cp().map(str::to_owned) else { return false };
+        let Some(cp) = self.current_cp().map(str::to_owned) else {
+            return false;
+        };
         match key.code {
             KeyCode::Char('+') | KeyCode::Char('i') => {
                 self.checkpoint();
@@ -1497,7 +1616,9 @@ impl App {
                 } else if self.is_installed(&cp) {
                     self.checkpoint();
                     self.remove.insert(cp.clone());
-                    self.message = format!("{cp} marked for removal: the preview (A) shows whether anything needs it");
+                    self.message = format!(
+                        "{cp} marked for removal: the preview (A) shows whether anything needs it"
+                    );
                 } else {
                     self.message = format!("{cp} is not installed");
                 }
@@ -1556,16 +1677,20 @@ impl App {
         let at = self.flags.selected().unwrap_or(0);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.flags.select(Some(at.saturating_sub(1))),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.flags.select(Some((at + 1).min(count.saturating_sub(1))))
-            }
+            KeyCode::Down | KeyCode::Char('j') => self
+                .flags
+                .select(Some((at + 1).min(count.saturating_sub(1)))),
             KeyCode::PageUp => self.flags.select(Some(at.saturating_sub(10))),
-            KeyCode::PageDown => self.flags.select(Some((at + 10).min(count.saturating_sub(1)))),
+            KeyCode::PageDown => self
+                .flags
+                .select(Some((at + 10).min(count.saturating_sub(1)))),
             KeyCode::Char(' ') | KeyCode::Enter => self.toggle_flag(),
             KeyCode::Char('d') => self.drop_flag_override(),
             KeyCode::Char('o') => self.group_set(true),
             KeyCode::Char('*') => self.group_set(false),
-            KeyCode::Esc | KeyCode::Tab | KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::List,
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Left | KeyCode::Char('h') => {
+                self.focus = Focus::List
+            }
             _ => {}
         }
     }
@@ -1585,7 +1710,9 @@ impl App {
                 self.sec_sel = (self.sec_sel + 1).min(count.saturating_sub(1));
                 self.sec_scroll = 0;
             }
-            KeyCode::PageDown | KeyCode::Char(' ') => self.sec_scroll = self.sec_scroll.saturating_add(10),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.sec_scroll = self.sec_scroll.saturating_add(10)
+            }
             KeyCode::PageUp => self.sec_scroll = self.sec_scroll.saturating_sub(10),
             KeyCode::Char('f') => match &self.advisories {
                 Some(Ok(list)) if !list.is_empty() => {
@@ -1611,7 +1738,9 @@ impl App {
                 self.news_sel = (self.news_sel + 1).min(last);
                 self.news_scroll = 0;
             }
-            KeyCode::PageDown | KeyCode::Char(' ') => self.news_scroll = self.news_scroll.saturating_add(10),
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.news_scroll = self.news_scroll.saturating_add(10)
+            }
             KeyCode::PageUp => self.news_scroll = self.news_scroll.saturating_sub(10),
             KeyCode::Char('m') => {
                 if self.unread_news() == 0 {
@@ -1630,8 +1759,12 @@ impl App {
         let items = self.pending_items();
         let last = items.len().saturating_sub(1);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.pending_sel = self.pending_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.pending_sel = (self.pending_sel + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.pending_sel = self.pending_sel.saturating_sub(1)
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.pending_sel = (self.pending_sel + 1).min(last)
+            }
             KeyCode::Char('x') | KeyCode::Char('-') | KeyCode::Delete | KeyCode::Backspace => {
                 if let Some(item) = items.get(self.pending_sel) {
                     self.drop_pending(item);
@@ -1677,10 +1810,20 @@ mod tests {
     #[test]
     fn searches_descriptions_after_names() {
         let hay = "net-p2p/transmission a fast, easy, and free bittorrent client";
-        assert_eq!(score("net-p2p/transmission", hay, "bittorrent client"), Some(8));
-        assert_eq!(score("net-p2p/transmission", hay, "client torrent"), Some(8), "words in any order");
+        assert_eq!(
+            score("net-p2p/transmission", hay, "bittorrent client"),
+            Some(8)
+        );
+        assert_eq!(
+            score("net-p2p/transmission", hay, "client torrent"),
+            Some(8),
+            "words in any order"
+        );
         assert_eq!(score("net-p2p/transmission", hay, "video"), None);
-        assert!(score("net-p2p/transmission", hay, "trans") < score("net-p2p/transmission", hay, "torrent"));
+        assert!(
+            score("net-p2p/transmission", hay, "trans")
+                < score("net-p2p/transmission", hay, "torrent")
+        );
     }
 
     fn info(binaries: &[&[&str]]) -> PkgInfo {
@@ -1710,12 +1853,18 @@ mod tests {
     #[test]
     fn binary_status() {
         let i = info(&[&["nls"], &["nls", "gtk"]]);
-        assert!(matches!(bin_status(&i, &set(&["nls", "gtk"])), BinStatus::Prebuilt));
+        assert!(matches!(
+            bin_status(&i, &set(&["nls", "gtk"])),
+            BinStatus::Prebuilt
+        ));
         match bin_status(&i, &set(&["nls", "gtk", "qt6"])) {
             BinStatus::Compiles(diff) => assert_eq!(diff, vec!["+qt6"]),
             _ => panic!("expected Compiles"),
         }
-        assert!(matches!(bin_status(&info(&[]), &set(&[])), BinStatus::NoBuild));
+        assert!(matches!(
+            bin_status(&info(&[]), &set(&[])),
+            BinStatus::NoBuild
+        ));
         let mut none = info(&[]);
         none.binhost = false;
         assert!(matches!(bin_status(&none, &set(&[])), BinStatus::Unused));

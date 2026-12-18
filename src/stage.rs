@@ -21,7 +21,10 @@ pub const LEGACY_FILES: [&str; 2] = [
 
 /// The old-name files still on the system
 pub fn legacy_present() -> Vec<&'static str> {
-    LEGACY_FILES.into_iter().filter(|p| Path::new(p).exists()).collect()
+    LEGACY_FILES
+        .into_iter()
+        .filter(|p| Path::new(p).exists())
+        .collect()
 }
 const HEADER: &str = "# Managed by emberge: changes made here are kept, comments are not.\n";
 
@@ -44,7 +47,10 @@ impl Overrides {
         }
         let mut keywords = parse_keywords(&read(LEGACY_FILES[1]));
         keywords.extend(parse_keywords(&read(KW_FILE)));
-        Self { use_flags, keywords }
+        Self {
+            use_flags,
+            keywords,
+        }
     }
 
     pub fn use_text(&self) -> String {
@@ -95,7 +101,9 @@ fn parse_use(text: &str) -> BTreeMap<String, BTreeMap<String, bool>> {
                 Some(name) => (name, false),
                 None => (token, true),
             };
-            map.entry(atom.to_owned()).or_default().insert(name.to_owned(), on);
+            map.entry(atom.to_owned())
+                .or_default()
+                .insert(name.to_owned(), on);
         }
     }
     map
@@ -142,7 +150,8 @@ impl Plan {
 
     /// Whether those changes alter what packages are built with
     pub fn globals_rebuild(&self) -> bool {
-        self.profile.is_some() || crate::settings::needs_update(&self.make_conf_old, &self.make_conf_new)
+        self.profile.is_some()
+            || crate::settings::needs_update(&self.make_conf_old, &self.make_conf_new)
     }
 }
 
@@ -169,7 +178,9 @@ fn in_path(tool: &str) -> bool {
 }
 
 fn is_root() -> bool {
-    fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(false)
+    fs::metadata("/proc/self")
+        .map(|m| m.uid() == 0)
+        .unwrap_or(false)
 }
 
 /// The command that runs things as root: none when already root
@@ -237,31 +248,59 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
     if plan.make_conf_old != plan.make_conf_new {
         let real = Path::new(crate::settings::MAKE_CONF);
         if real.is_dir() {
-            bail!("{} is a directory: emberge only edits a make.conf file", real.display());
+            bail!(
+                "{} is a directory: emberge only edits a make.conf file",
+                real.display()
+            );
         }
         let now = fs::read_to_string(real).unwrap_or_default();
         if now != plan.make_conf_old {
-            bail!("{} changed since emberge read it: restart emberge and make the change again", real.display());
+            bail!(
+                "{} changed since emberge read it: restart emberge and make the change again",
+                real.display()
+            );
         }
         let staged = dir.join("make.conf");
-        fs::write(&staged, &plan.make_conf_new).with_context(|| format!("could not write {}", staged.display()))?;
+        fs::write(&staged, &plan.make_conf_new)
+            .with_context(|| format!("could not write {}", staged.display()))?;
         let dest = sh_quote(crate::settings::MAKE_CONF);
         let backup = sh_quote(&format!("{}.emberge.bak", crate::settings::MAKE_CONF));
         lines.push(format!("cp -a {dest} {backup}"));
-        lines.push(format!("install -m 0644 {} {dest}", sh_quote(&staged.to_string_lossy())));
+        lines.push(format!(
+            "install -m 0644 {} {dest}",
+            sh_quote(&staged.to_string_lossy())
+        ));
         lines.push(format!(
             "echo {}",
-            sh_quote(&format!(">>> Wrote {} (the old one is {}.emberge.bak)", crate::settings::MAKE_CONF, crate::settings::MAKE_CONF))
+            sh_quote(&format!(
+                ">>> Wrote {} (the old one is {}.emberge.bak)",
+                crate::settings::MAKE_CONF,
+                crate::settings::MAKE_CONF
+            ))
         ));
     }
     if let Some(profile) = &plan.profile {
         lines.push(format!("eselect profile set {}", sh_quote(profile)));
-        lines.push(format!("echo {}", sh_quote(&format!(">>> Profile set to {profile}"))));
+        lines.push(format!(
+            "echo {}",
+            sh_quote(&format!(">>> Profile set to {profile}"))
+        ));
     }
     let ask = if ask { " --ask" } else { "" };
-    let quoted = |atoms: &[String]| atoms.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
+    let quoted = |atoms: &[String]| {
+        atoms
+            .iter()
+            .map(|a| sh_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     if plan.update_world {
-        let mut args = vec!["--update".to_owned(), "--deep".into(), "--newuse".into(), "@world".into()];
+        let mut args = vec![
+            "--update".to_owned(),
+            "--deep".into(),
+            "--newuse".into(),
+            "@world".into(),
+        ];
         args.extend(plan.install.iter().cloned());
         lines.push(format!("emerge --verbose{ask} {}", quoted(&args)));
     } else {
@@ -269,7 +308,10 @@ pub fn script(plan: &Plan, removable: &[String], cleanup: bool, ask: bool) -> Re
             lines.push(format!("emerge --verbose{ask} {}", quoted(&plan.install)));
         }
         if !plan.rebuild.is_empty() {
-            lines.push(format!("emerge --verbose --oneshot{ask} {}", quoted(&plan.rebuild)));
+            lines.push(format!(
+                "emerge --verbose --oneshot{ask} {}",
+                quoted(&plan.rebuild)
+            ));
         }
     }
     if !removable.is_empty() {
@@ -330,8 +372,13 @@ mod tests {
         let s = script(&plan(), &["sys-process/htop".to_owned()], false, false).unwrap();
         assert!(s.contains("emerge --verbose 'app-editors/neovim'\n"));
         assert!(s.contains("emerge --verbose --oneshot 'net-p2p/transmission'\n"));
-        assert!(s.contains("emerge --deselect 'sys-process/htop'\nemerge --depclean 'sys-process/htop'\n"));
-        assert!(!s.contains("install -D"), "no file changes, no files written");
+        assert!(s.contains(
+            "emerge --deselect 'sys-process/htop'\nemerge --depclean 'sys-process/htop'\n"
+        ));
+        assert!(
+            !s.contains("install -D"),
+            "no file changes, no files written"
+        );
     }
 
     #[test]
@@ -339,7 +386,9 @@ mod tests {
         let mut p = plan();
         p.update_world = true;
         let s = script(&p, &[], false, false).unwrap();
-        assert!(s.contains("emerge --verbose '--update' '--deep' '--newuse' '@world' 'app-editors/neovim'"));
+        assert!(s.contains(
+            "emerge --verbose '--update' '--deep' '--newuse' '@world' 'app-editors/neovim'"
+        ));
         assert!(!s.contains("--oneshot") && !s.contains("depclean"));
         assert_eq!(install_args(&p).unwrap().len(), 5);
     }
@@ -350,8 +399,13 @@ mod tests {
         p.profile = Some("default/linux/amd64/23.0/desktop/plasma".into());
         p.update_world = true;
         let s = script(&p, &[], false, false).unwrap();
-        let set = s.find("eselect profile set 'default/linux/amd64/23.0/desktop/plasma'").unwrap();
-        assert!(set < s.find("@world").unwrap(), "the profile changes before the update");
+        let set = s
+            .find("eselect profile set 'default/linux/amd64/23.0/desktop/plasma'")
+            .unwrap();
+        assert!(
+            set < s.find("@world").unwrap(),
+            "the profile changes before the update"
+        );
     }
 
     #[test]
@@ -360,7 +414,9 @@ mod tests {
         p.legacy = LEGACY_FILES.map(String::from).to_vec();
         let s = script(&p, &[], false, false).unwrap();
         let write = s.find("package.use/zz-emberge").unwrap();
-        let remove = s.find("rm -f '/etc/portage/package.use/zz-gentoo-tui'").unwrap();
+        let remove = s
+            .find("rm -f '/etc/portage/package.use/zz-gentoo-tui'")
+            .unwrap();
         assert!(write < remove, "the new files exist before the old ones go");
         assert!(s.contains("package.accept_keywords/zz-emberge"));
     }

@@ -49,7 +49,13 @@ pub struct Globals {
 
 /// The variables that change what packages are built with: changing them
 /// needs a whole-system update (MAKEOPTS and FEATURES only change how)
-pub const REBUILDING: [&str; 5] = ["USE", "VIDEO_CARDS", "INPUT_DEVICES", "L10N", "ACCEPT_KEYWORDS"];
+pub const REBUILDING: [&str; 5] = [
+    "USE",
+    "VIDEO_CARDS",
+    "INPUT_DEVICES",
+    "L10N",
+    "ACCEPT_KEYWORDS",
+];
 
 /// Whether going from make.conf `old` to `new` changes what is built
 pub fn needs_update(old: &str, new: &str) -> bool {
@@ -72,8 +78,12 @@ fn find(text: &str, var: &str) -> Option<(usize, usize, String)> {
         offset += line.len();
         i += 1;
         let trimmed = line.trim_start();
-        let trimmed = trimmed.strip_prefix("export ").map_or(trimmed, str::trim_start);
-        let Some(rest) = trimmed.strip_prefix(var).and_then(|r| r.strip_prefix('=')) else { continue };
+        let trimmed = trimmed
+            .strip_prefix("export ")
+            .map_or(trimmed, str::trim_start);
+        let Some(rest) = trimmed.strip_prefix(var).and_then(|r| r.strip_prefix('=')) else {
+            continue;
+        };
         let rest = rest.trim_end_matches(['\n', '\r']);
         let value = if let Some(quote @ ('"' | '\'')) = rest.chars().next() {
             // A quoted value may run over several lines
@@ -103,10 +113,19 @@ pub fn set(text: &str, var: &str, value: Option<&str>) -> String {
     let line = value.map(|v| format!("{var}=\"{v}\"\n"));
     match (find(text, var), line) {
         (Some((start, end, _)), line) => {
-            format!("{}{}{}", &text[..start], line.unwrap_or_default(), &text[end..])
+            format!(
+                "{}{}{}",
+                &text[..start],
+                line.unwrap_or_default(),
+                &text[end..]
+            )
         }
         (None, Some(line)) => {
-            let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+            let sep = if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
             format!("{text}{sep}{line}")
         }
         (None, None) => text.to_owned(),
@@ -163,7 +182,13 @@ impl Variable {
                     Source::MakeConf
                 }
             }
-            Some(own) if own.iter().any(|t| t == opt || t.strip_prefix('-') == Some(opt)) => Source::MakeConf,
+            Some(own)
+                if own
+                    .iter()
+                    .any(|t| t == opt || t.strip_prefix('-') == Some(opt)) =>
+            {
+                Source::MakeConf
+            }
             _ => Source::Profile,
         };
         (on, source)
@@ -198,9 +223,15 @@ impl Variable {
             .into_iter()
             .filter(|t| t != opt && t.strip_prefix('-') != Some(opt))
             .collect();
-        let profile_on = incremental(self.defaults.iter().chain(&own)).iter().any(|t| t == opt);
+        let profile_on = incremental(self.defaults.iter().chain(&own))
+            .iter()
+            .any(|t| t == opt);
         if profile_on == on {
-            own.push(if on { format!("-{opt}") } else { opt.to_owned() });
+            own.push(if on {
+                format!("-{opt}")
+            } else {
+                opt.to_owned()
+            });
         }
         let value = (!own.is_empty()).then(|| own.join(" "));
         set(text, &self.name, value.as_deref())
@@ -225,7 +256,10 @@ pub fn jobs(text: &str) -> Option<u64> {
 pub fn set_jobs(text: &str, n: u64) -> String {
     let mut own = tokens(text, "MAKEOPTS").unwrap_or_default();
     let new = format!("-j{n}");
-    match own.iter().position(|t| t.starts_with("-j") || t.starts_with("--jobs")) {
+    match own
+        .iter()
+        .position(|t| t.starts_with("-j") || t.starts_with("--jobs"))
+    {
         Some(i) => own[i] = new,
         None => own.insert(0, new),
     }
@@ -255,7 +289,10 @@ mod tests {
 
     #[test]
     fn reads_and_writes_one_variable() {
-        assert_eq!(tokens(CONF, "FEATURES").unwrap(), vec!["parallel-install", "getbinpkg"]);
+        assert_eq!(
+            tokens(CONF, "FEATURES").unwrap(),
+            vec!["parallel-install", "getbinpkg"]
+        );
         assert_eq!(tokens(CONF, "LC_MESSAGES").unwrap(), vec!["C.utf8"]);
         assert!(tokens(CONF, "USE").is_none());
         assert!(tokens(CONF, "FLAGS").is_none(), "COMMON_FLAGS is not FLAGS");
@@ -292,15 +329,25 @@ mod tests {
     fn video_cards_replace_the_profile() {
         let v = var("VIDEO_CARDS", &["amdgpu", "intel", "radeonsi"]);
         let t = v.toggle(CONF, "intel");
-        assert_eq!(tokens(&t, "VIDEO_CARDS").unwrap(), vec!["amdgpu", "radeonsi"]);
+        assert_eq!(
+            tokens(&t, "VIDEO_CARDS").unwrap(),
+            vec!["amdgpu", "radeonsi"]
+        );
         assert_eq!(v.state(&t, "amdgpu"), (true, Source::MakeConf));
-        assert_eq!(v.toggle(&t, "intel"), CONF, "the same list as the profile: no line");
+        assert_eq!(
+            v.toggle(&t, "intel"),
+            CONF,
+            "the same list as the profile: no line"
+        );
     }
 
     #[test]
     fn only_some_variables_need_an_update() {
         assert!(!needs_update(CONF, &set_jobs(CONF, 3)));
-        assert!(!needs_update(CONF, &set(CONF, "FEATURES", Some("getbinpkg"))));
+        assert!(!needs_update(
+            CONF,
+            &set(CONF, "FEATURES", Some("getbinpkg"))
+        ));
         assert!(needs_update(CONF, &set(CONF, "USE", Some("-wayland"))));
     }
 

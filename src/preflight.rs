@@ -158,7 +158,13 @@ pub fn parse_depclean(output: &str, asked: &[String]) -> (Vec<String>, Vec<(Stri
             kept.push((pkg.trim().to_owned(), Vec::new()));
         } else if line.starts_with("    ") && trimmed.contains(" requires ") {
             if let Some((_, by)) = kept.last_mut() {
-                by.push(trimmed.split(" requires ").next().unwrap_or(trimmed).to_owned());
+                by.push(
+                    trimmed
+                        .split(" requires ")
+                        .next()
+                        .unwrap_or(trimmed)
+                        .to_owned(),
+                );
             }
         }
     }
@@ -198,7 +204,10 @@ fn parse_entry(line: &str) -> Option<Entry> {
     let (inside, after) = rest.split_once(']')?;
     let mut words = inside.split_whitespace();
     let kind = words.next()?.to_owned();
-    if !matches!(kind.as_str(), "ebuild" | "binary" | "blocks" | "uninstall" | "nomerge") {
+    if !matches!(
+        kind.as_str(),
+        "ebuild" | "binary" | "blocks" | "uninstall" | "nomerge"
+    ) {
         return None;
     }
     let letters: String = words.collect();
@@ -259,11 +268,16 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
     let portage = root.join("etc/portage");
     fs::create_dir_all(&portage)?;
     let real = Path::new("/etc/portage");
-    for entry in fs::read_dir(real).context("could not read /etc/portage")?.flatten() {
+    for entry in fs::read_dir(real)
+        .context("could not read /etc/portage")?
+        .flatten()
+    {
         let name = entry.file_name();
         let path = entry.path();
         match name.to_str() {
-            Some("package.use") | Some("package.accept_keywords") => link_entries(&path, &portage.join(&name))?,
+            Some("package.use") | Some("package.accept_keywords") => {
+                link_entries(&path, &portage.join(&name))?
+            }
             // A relative link would point nowhere from the copy
             Some("make.profile") => {
                 let current = fs::canonicalize(&path)?;
@@ -271,8 +285,11 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
                     // .../profiles/<current> -> .../profiles/<new>
                     Some(new) => {
                         let text = current.to_string_lossy();
-                        let base = text.find("/profiles/").map(|i| &text[..i + "/profiles/".len()]);
-                        base.map(|b| Path::new(b).join(new)).context("the profile is not in a repository's profiles directory")?
+                        let base = text
+                            .find("/profiles/")
+                            .map(|i| &text[..i + "/profiles/".len()]);
+                        base.map(|b| Path::new(b).join(new))
+                            .context("the profile is not in a repository's profiles directory")?
                     }
                     None => current,
                 };
@@ -284,7 +301,10 @@ fn config_root(plan: &Plan) -> Result<std::path::PathBuf> {
             _ => symlink(&path, portage.join(&name))?,
         }
     }
-    for (dir, text) in [("package.use", &plan.use_new), ("package.accept_keywords", &plan.kw_new)] {
+    for (dir, text) in [
+        ("package.use", &plan.use_new),
+        ("package.accept_keywords", &plan.kw_new),
+    ] {
         fs::create_dir_all(portage.join(dir))?;
         fs::write(portage.join(dir).join(OWN_FILE), text)?;
     }
@@ -298,7 +318,8 @@ fn emerge_output(args: &[String], root: &Path) -> std::io::Result<(bool, String)
         .env("PORTAGE_CONFIGROOT", root)
         .env("NOCOLOR", "true")
         .output()?;
-    let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
     Ok((output.status.success(), text))
 }
 
@@ -333,7 +354,10 @@ pub fn run(plan: &Plan) -> Preview {
         if !ok && notes.is_empty() {
             // Show the end of what emerge said, whatever its form
             let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-            notes = lines[lines.len().saturating_sub(25)..].iter().map(|l| l.to_string()).collect();
+            notes = lines[lines.len().saturating_sub(25)..]
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
         }
         if entries.iter().any(Entry::compiles) {
             match crate::history::History::load() {
@@ -358,7 +382,11 @@ pub fn run(plan: &Plan) -> Preview {
     }
 
     if !plan.remove.is_empty() {
-        let mut full = vec!["--pretend".to_owned(), "--depclean".to_owned(), "--verbose".to_owned()];
+        let mut full = vec![
+            "--pretend".to_owned(),
+            "--depclean".to_owned(),
+            "--verbose".to_owned(),
+        ];
         full.extend(plan.remove.iter().cloned());
         match emerge_output(&full, &root) {
             Ok((_, text)) => {
@@ -368,7 +396,9 @@ pub fn run(plan: &Plan) -> Preview {
             }
             Err(e) => {
                 preview.ok = false;
-                preview.notes.push(format!("Could not run emerge --depclean: {e}"));
+                preview
+                    .notes
+                    .push(format!("Could not run emerge --depclean: {e}"));
             }
         }
     }
@@ -378,7 +408,9 @@ pub fn run(plan: &Plan) -> Preview {
             Ok((_, text)) => preview.cleanup = parse_cleanup(&text),
             Err(e) => {
                 preview.ok = false;
-                preview.notes.push(format!("Could not run emerge --depclean: {e}"));
+                preview
+                    .notes
+                    .push(format!("Could not run emerge --depclean: {e}"));
             }
         }
     }
@@ -411,7 +443,10 @@ NOTE: The --binpkg-respect-use=n option will prevent emerge
     #[test]
     fn parses_full_cleanup() {
         let out = "All selected packages: =dev-lang/lua-5.4.8 =dev-libs/foo-1-r1\n\nNumber to remove:     2\n";
-        assert_eq!(parse_cleanup(out), vec!["dev-lang/lua-5.4.8", "dev-libs/foo-1-r1"]);
+        assert_eq!(
+            parse_cleanup(out),
+            vec!["dev-lang/lua-5.4.8", "dev-libs/foo-1-r1"]
+        );
         assert!(parse_cleanup(">>> No packages selected for removal by depclean").is_empty());
     }
 

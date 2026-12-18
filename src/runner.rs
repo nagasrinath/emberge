@@ -30,8 +30,12 @@ impl Progress {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix(">>> Emerging") {
             // ">>> Emerging (3 of 12) cat/pkg-1.0::gentoo" or "Emerging binary (3 of 12) ..."
-            if let Some((counts, package)) = rest.split_once('(').and_then(|(_, r)| r.split_once(')')) {
-                let mut nums = counts.split(" of ").filter_map(|n| n.trim().parse::<usize>().ok());
+            if let Some((counts, package)) =
+                rest.split_once('(').and_then(|(_, r)| r.split_once(')'))
+            {
+                let mut nums = counts
+                    .split(" of ")
+                    .filter_map(|n| n.trim().parse::<usize>().ok());
                 if let (Some(n), Some(m)) = (nums.next(), nums.next()) {
                     self.current = Some((n, m, package.trim().to_owned()));
                     self.since = Some(Instant::now());
@@ -93,7 +97,9 @@ impl Runner {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let pair = native_pty_system().openpty(size).context("could not open a pseudo-terminal")?;
+        let pair = native_pty_system()
+            .openpty(size)
+            .context("could not open a pseudo-terminal")?;
         let mut cmd = match prefix {
             Some(p) => {
                 let mut c = CommandBuilder::new(p);
@@ -104,7 +110,10 @@ impl Runner {
         };
         cmd.args(["-c", script]);
         cmd.cwd("/");
-        let child = pair.slave.spawn_command(cmd).context("could not start the script")?;
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .context("could not start the script")?;
         drop(pair.slave);
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 10_000)));
@@ -249,7 +258,11 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert_eq!(runner.finished.map(|(ok, _)| ok), Some(false), "exit 3 is a failure");
+        assert_eq!(
+            runner.finished.map(|(ok, _)| ok),
+            Some(false),
+            "exit 3 is a failure"
+        );
         let progress = runner.progress.lock().unwrap().clone();
         assert_eq!(progress.current.map(|c| (c.0, c.1)), Some((1, 2)));
     }
@@ -257,15 +270,28 @@ mod tests {
     #[test]
     fn reads_progress() {
         let mut p = Progress::default();
-        p.line(&strip_escapes("\x1b[32m>>>\x1b[0m Emerging (3 of 12) net-p2p/transmission-4.1.4::gentoo\r\n"));
-        assert_eq!(p.current, Some((3, 12, "net-p2p/transmission-4.1.4::gentoo".into())));
+        p.line(&strip_escapes(
+            "\x1b[32m>>>\x1b[0m Emerging (3 of 12) net-p2p/transmission-4.1.4::gentoo\r\n",
+        ));
+        assert_eq!(
+            p.current,
+            Some((3, 12, "net-p2p/transmission-4.1.4::gentoo".into()))
+        );
         p.line(">>> Emerging binary (4 of 12) dev-libs/foo-1-1::gentoo");
         assert_eq!(p.current.as_ref().map(|c| c.0), Some(4));
         p.line(">>> Completed (4 of 12) dev-libs/foo-1-1::gentoo");
         assert_eq!(p.completed, 1);
         p.line(" * IMPORTANT: 2 config files in '/etc' need updating.");
-        assert!(p.config_note.as_deref().unwrap().starts_with("IMPORTANT: 2 config files"));
+        assert!(p
+            .config_note
+            .as_deref()
+            .unwrap()
+            .starts_with("IMPORTANT: 2 config files"));
         p.line(" * ERROR: app-misc/foo-1::gentoo failed (compile phase):");
-        assert!(p.error.as_deref().unwrap().starts_with("ERROR: app-misc/foo"));
+        assert!(p
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("ERROR: app-misc/foo"));
     }
 }

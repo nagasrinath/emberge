@@ -121,7 +121,10 @@ impl Bridge {
                     request: request.clone(),
                     message: message.to_owned(),
                 };
-                if writeln!(stdin, "{request}").and_then(|_| stdin.flush()).is_err() {
+                if writeln!(stdin, "{request}")
+                    .and_then(|_| stdin.flush())
+                    .is_err()
+                {
                     let _ = res_tx.send(fail("the Portage helper stopped"));
                     break;
                 }
@@ -131,8 +134,9 @@ impl Bridge {
                         let _ = res_tx.send(fail("the Portage helper stopped"));
                         break;
                     }
-                    Ok(_) => serde_json::from_str(&line)
-                        .unwrap_or_else(|e| fail(&format!("unexpected answer from the Portage helper: {e}"))),
+                    Ok(_) => serde_json::from_str(&line).unwrap_or_else(|e| {
+                        fail(&format!("unexpected answer from the Portage helper: {e}"))
+                    }),
                 };
                 if res_tx.send(response).is_err() {
                     break;

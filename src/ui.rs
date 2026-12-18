@@ -3,13 +3,17 @@
 use std::collections::BTreeSet;
 
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{
+    Block, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Wrap,
+};
 
+use crate::app::{
+    bin_status, App, BinStatus, Focus, Mark, Mode, PendingItem, PreviewView, Section,
+};
 use crate::history::{self, History};
-use crate::app::{bin_status, App, BinStatus, Focus, Mark, Mode, PendingItem, PreviewView, Section};
-use crate::settings::{self, Source, MAKE_CONF};
 use crate::portage::PkgInfo;
 use crate::runner::Runner;
+use crate::settings::{self, Source, MAKE_CONF};
 use crate::stage::{KW_FILE, USE_FILE};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -44,8 +48,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn block(title: String, focused: bool) -> Block<'static> {
-    let colour = if focused { Color::Cyan } else { Color::DarkGray };
-    Block::bordered().title(title).border_style(Style::new().fg(colour))
+    let colour = if focused {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    Block::bordered()
+        .title(title)
+        .border_style(Style::new().fg(colour))
 }
 
 fn dim() -> Style {
@@ -67,7 +77,10 @@ fn draw_search(f: &mut Frame, app: &App, area: Rect) {
     } else if app.query.is_empty() {
         Line::from(vec![
             Span::styled("█", Style::new().fg(Color::Cyan)),
-            Span::styled(" type a package name · ↑↓ move · Enter opens its flags · Esc for commands", dim()),
+            Span::styled(
+                " type a package name · ↑↓ move · Enter opens its flags · Esc for commands",
+                dim(),
+            ),
         ])
     } else {
         let cursor = if focused { "█" } else { "" };
@@ -76,7 +89,10 @@ fn draw_search(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(cursor, Style::new().fg(Color::Cyan)),
         ])
     };
-    f.render_widget(Paragraph::new(line).block(block(" Search ".into(), focused)), area);
+    f.render_widget(
+        Paragraph::new(line).block(block(" Search ".into(), focused)),
+        area,
+    );
 }
 
 fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
@@ -121,7 +137,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let title = if app.loading {
         " Packages (loading…) ".to_owned()
     } else {
-        let only = if app.installed_only { ", installed only" } else { "" };
+        let only = if app.installed_only {
+            ", installed only"
+        } else {
+            ""
+        };
         let refresh = if app.refreshing { " ⟳" } else { "" };
         format!(" Packages ({}{only}){refresh} ", app.filtered.len())
     };
@@ -142,7 +162,10 @@ fn highlight(name: &str, query: &str) -> Vec<Span<'static>> {
             if name.is_char_boundary(at) && name.is_char_boundary(at + query.len()) {
                 return vec![
                     Span::raw(name[..at].to_owned()),
-                    Span::styled(name[at..at + query.len()].to_owned(), Style::new().bold().underlined()),
+                    Span::styled(
+                        name[at..at + query.len()].to_owned(),
+                        Style::new().bold().underlined(),
+                    ),
                     Span::raw(name[at + query.len()..].to_owned()),
                 ];
             }
@@ -162,9 +185,15 @@ fn binary_line(info: &PkgInfo, status: &BinStatus) -> Option<Line<'static>> {
     let label = Span::styled("Binary     ", dim());
     let line = match status {
         BinStatus::Unused => return None,
-        BinStatus::Prebuilt => Line::from(vec![label, Span::styled("prebuilt on the binhost", green())]),
+        BinStatus::Prebuilt => Line::from(vec![
+            label,
+            Span::styled("prebuilt on the binhost", green()),
+        ]),
         BinStatus::NoBuild => {
-            let mut spans = vec![label, Span::styled("none on the binhost: compiles", yellow())];
+            let mut spans = vec![
+                label,
+                Span::styled("none on the binhost: compiles", yellow()),
+            ];
             if let Some(alt) = &info.bin_alternative {
                 spans.push(Span::raw(format!(" · prebuilt alternative: {alt}")));
             }
@@ -190,7 +219,12 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         return message(f, area, text.into(), dim());
     };
     if let Some(err) = app.failed.get(&current) {
-        return message(f, area, format!("{current}: {err}"), Style::new().fg(Color::Red));
+        return message(
+            f,
+            area,
+            format!("{current}: {err}"),
+            Style::new().fg(Color::Red),
+        );
     }
     // Until the new details arrive, the previous ones stay (no flashing)
     let (info, stale) = match app.cache.get(&current) {
@@ -215,11 +249,19 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     let mut header = vec![
         Line::from(vec![
             Span::styled(info.cp.clone(), Style::new().bold()),
-            Span::raw(info.target.as_deref().map(|v| format!("  {v}")).unwrap_or_default()),
+            Span::raw(
+                info.target
+                    .as_deref()
+                    .map(|v| format!("  {v}"))
+                    .unwrap_or_default(),
+            ),
         ]),
         Line::raw(info.description.clone()),
         Line::styled(info.homepage.clone(), dim()),
-        Line::from(vec![Span::styled("License    ", dim()), Span::raw(info.license.clone())]),
+        Line::from(vec![
+            Span::styled("License    ", dim()),
+            Span::raw(info.license.clone()),
+        ]),
         Line::from(vec![
             Span::styled("Installed  ", dim()),
             if info.installed.is_empty() {
@@ -231,7 +273,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     ];
     header.extend(binary_line(&info, &status));
     if app.queue.contains(&cp) {
-        header.push(Line::styled("Queued for installation: A applies, c lists all changes", yellow()));
+        header.push(Line::styled(
+            "Queued for installation: A applies, c lists all changes",
+            yellow(),
+        ));
     }
     if app.remove.contains(&cp) {
         header.push(Line::styled(
@@ -240,10 +285,20 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         ));
     }
     if app.pending.keywords.contains(&cp) {
-        let staged = if app.saved.keywords.contains(&cp) { "" } else { " (staged)" };
-        header.push(Line::styled(format!("Testing versions (~{}) accepted{staged}", app.arch), yellow()));
+        let staged = if app.saved.keywords.contains(&cp) {
+            ""
+        } else {
+            " (staged)"
+        };
+        header.push(Line::styled(
+            format!("Testing versions (~{}) accepted{staged}", app.arch),
+            yellow(),
+        ));
     } else if app.saved.keywords.contains(&cp) {
-        header.push(Line::styled("Testing versions no longer accepted after applying", yellow()));
+        header.push(Line::styled(
+            "Testing versions no longer accepted after applying",
+            yellow(),
+        ));
     } else if !info.visible {
         header.push(Line::styled(
             format!("No version can be installed now: see Status below. If it says ~{}, t accepts testing versions.", app.arch),
@@ -262,7 +317,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     .areas(area);
 
     let head_title = if stale {
-        Span::styled(format!(" Loading {current}… "), Style::new().fg(Color::Cyan))
+        Span::styled(
+            format!(" Loading {current}… "),
+            Style::new().fg(Color::Cyan),
+        )
     } else {
         Span::raw(" Package ")
     };
@@ -280,7 +338,11 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         .rev()
         .map(|v| {
             let target = info.target.as_deref() == Some(v.version.as_str());
-            let marker = format!("{}{}", if v.installed { "i" } else { " " }, if target { ">" } else { " " });
+            let marker = format!(
+                "{}{}",
+                if v.installed { "i" } else { " " },
+                if target { ">" } else { " " }
+            );
             let status = if v.masks.is_empty() {
                 Span::styled("ok", green())
             } else {
@@ -305,8 +367,13 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Min(10),
         ],
     )
-    .header(Row::new(vec!["", "Version", "Slot", "Repository", "Status"]).style(Style::new().bold()))
-    .block(block(" Versions (i installed, > would be installed) ".into(), false));
+    .header(
+        Row::new(vec!["", "Version", "Slot", "Repository", "Status"]).style(Style::new().bold()),
+    )
+    .block(block(
+        " Versions (i installed, > would be installed) ".into(),
+        false,
+    ));
     f.render_widget(table, vers);
 
     // USE flags
@@ -319,7 +386,13 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             flags,
         );
     } else {
-        let width = info.flags.iter().map(|fl| fl.name.len()).max().unwrap_or(0).min(30);
+        let width = info
+            .flags
+            .iter()
+            .map(|fl| fl.name.len())
+            .max()
+            .unwrap_or(0)
+            .min(30);
         let items: Vec<ListItem> = info
             .flags
             .iter()
@@ -333,7 +406,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                     Style::new().fg(Color::Blue)
                 };
                 let mut spans = vec![
-                    Span::styled(if on { "[x] " } else { "[ ] " }, if fl.locked() { dim() } else { Style::new() }),
+                    Span::styled(
+                        if on { "[x] " } else { "[ ] " },
+                        if fl.locked() { dim() } else { Style::new() },
+                    ),
                     Span::styled(format!("{:<width$}", fl.name), name_style),
                     Span::raw("  "),
                 ];
@@ -344,17 +420,34 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                     Mark::None => Span::styled(fl.origin.clone(), dim()),
                 });
                 if compile_flags.contains(&fl.name) {
-                    spans.push(Span::styled("  ⚙ differs from the binary", Style::new().fg(Color::Magenta)));
+                    spans.push(Span::styled(
+                        "  ⚙ differs from the binary",
+                        Style::new().fg(Color::Magenta),
+                    ));
                 } else if fl.installed.is_some_and(|inst| inst != on) {
-                    spans.push(Span::styled("  ≠ installed", Style::new().fg(Color::Magenta)));
+                    spans.push(Span::styled(
+                        "  ≠ installed",
+                        Style::new().fg(Color::Magenta),
+                    ));
                 }
                 ListItem::new(Line::from(spans))
             })
             .collect();
         let list = List::new(items)
-            .block(block(format!(" USE flags ({}) ", info.flags.len()), focused))
-            .highlight_style(if focused { Style::new().reversed() } else { Style::new() });
-        let mut state = if stale { ListState::default() } else { app.flags.clone() };
+            .block(block(
+                format!(" USE flags ({}) ", info.flags.len()),
+                focused,
+            ))
+            .highlight_style(if focused {
+                Style::new().reversed()
+            } else {
+                Style::new()
+            });
+        let mut state = if stale {
+            ListState::default()
+        } else {
+            app.flags.clone()
+        };
         f.render_stateful_widget(list, flags, &mut state);
         if !stale {
             app.flags = state;
@@ -370,23 +463,37 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             let mut lines = vec![
                 Line::from(vec![
                     Span::styled(fl.name.clone(), Style::new().bold()),
-                    Span::styled(format!("   ebuild default: {default} · now set by: {}", fl.origin), dim()),
+                    Span::styled(
+                        format!("   ebuild default: {default} · now set by: {}", fl.origin),
+                        dim(),
+                    ),
                 ]),
-                Line::raw(if fl.desc.is_empty() { "(no description)".into() } else { fl.desc.clone() }),
+                Line::raw(if fl.desc.is_empty() {
+                    "(no description)".into()
+                } else {
+                    fl.desc.clone()
+                }),
             ];
             if fl.locked() {
-                lines.push(Line::styled("Fixed by the profile: package.use cannot change it.", dim()));
+                lines.push(Line::styled(
+                    "Fixed by the profile: package.use cannot change it.",
+                    dim(),
+                ));
             } else {
                 let after = bin_status(&info, &app.flags_on(&cp, &info, Some(&fl.name)));
                 let line = match (&status, &after) {
                     (_, BinStatus::Unused) => None,
-                    (BinStatus::Prebuilt, BinStatus::Prebuilt) => {
-                        Some(Line::styled("Switching it: still prebuilt (another binary build matches)", green()))
+                    (BinStatus::Prebuilt, BinStatus::Prebuilt) => Some(Line::styled(
+                        "Switching it: still prebuilt (another binary build matches)",
+                        green(),
+                    )),
+                    (_, BinStatus::Prebuilt) => {
+                        Some(Line::styled("Switching it: prebuilt", green()))
                     }
-                    (_, BinStatus::Prebuilt) => Some(Line::styled("Switching it: prebuilt", green())),
-                    (BinStatus::Prebuilt, _) => {
-                        Some(Line::styled("Switching it: compiles (no binary build has that)", yellow()))
-                    }
+                    (BinStatus::Prebuilt, _) => Some(Line::styled(
+                        "Switching it: compiles (no binary build has that)",
+                        yellow(),
+                    )),
                     _ => Some(Line::styled("Switching it: still compiles", dim())),
                 };
                 lines.extend(line);
@@ -445,7 +552,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         (hint.to_owned(), dim())
     };
     let unread = app.unread_news();
-    let news = if unread > 0 { format!(" {unread} unread news: N ") } else { String::new() };
+    let news = if unread > 0 {
+        format!(" {unread} unread news: N ")
+    } else {
+        String::new()
+    };
     let affecting = app.affecting();
     let sec = match affecting {
         0 => String::new(),
@@ -461,19 +572,31 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(area);
     f.render_widget(
-        Paragraph::new(Span::styled(news, Style::new().fg(Color::Black).bg(Color::Yellow))),
+        Paragraph::new(Span::styled(
+            news,
+            Style::new().fg(Color::Black).bg(Color::Yellow),
+        )),
         news_area,
     );
     f.render_widget(
-        Paragraph::new(Span::styled(sec, Style::new().fg(Color::White).bg(Color::Red).bold())),
+        Paragraph::new(Span::styled(
+            sec,
+            Style::new().fg(Color::White).bg(Color::Red).bold(),
+        )),
         sec_area,
     );
     f.render_widget(
-        Paragraph::new(Span::styled(chip, Style::new().fg(Color::Black).bg(chip_colour).bold())),
+        Paragraph::new(Span::styled(
+            chip,
+            Style::new().fg(Color::Black).bg(chip_colour).bold(),
+        )),
         chip_area,
     );
     f.render_widget(Paragraph::new(Line::styled(text, style)), left);
-    f.render_widget(Paragraph::new(Line::styled(counts, Style::new().fg(Color::Cyan))), right);
+    f.render_widget(
+        Paragraph::new(Line::styled(counts, Style::new().fg(Color::Cyan))),
+        right,
+    );
 }
 
 fn centered(area: Rect, percent_w: u16, percent_h: u16) -> Rect {
@@ -493,11 +616,17 @@ fn file_diff(lines: &mut Vec<Line<'static>>, path: &str, old: &str, new: &str) {
     }
     lines.push(Line::styled(path.to_owned(), Style::new().bold()));
     let content = |t: &str| -> Vec<String> {
-        t.lines().filter(|l| !l.starts_with('#')).map(str::to_owned).collect()
+        t.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
     };
     let (old, new) = (content(old), content(new));
     for l in old.iter().filter(|l| !new.contains(l)) {
-        lines.push(Line::styled(format!("  - {l}"), Style::new().fg(Color::Red)));
+        lines.push(Line::styled(
+            format!("  - {l}"),
+            Style::new().fg(Color::Red),
+        ));
     }
     for l in new.iter().filter(|l| !old.contains(l)) {
         lines.push(Line::styled(format!("  + {l}"), green()));
@@ -520,7 +649,12 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
     let mut lines = Vec::new();
     file_diff(&mut lines, USE_FILE, &plan.use_old, &plan.use_new);
     file_diff(&mut lines, KW_FILE, &plan.kw_old, &plan.kw_new);
-    file_diff(&mut lines, MAKE_CONF, &plan.make_conf_old, &plan.make_conf_new);
+    file_diff(
+        &mut lines,
+        MAKE_CONF,
+        &plan.make_conf_old,
+        &plan.make_conf_new,
+    );
     if !plan.legacy.is_empty() {
         lines.push(Line::styled(
             "Also moves the settings in zz-gentoo-tui (emberge's old name) to zz-emberge, unchanged.",
@@ -548,7 +682,10 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
     match &view.preview {
         None => {
             lines.push(Line::styled(
-                format!("Asking emerge what it would do… {}", elapsed(view.started.elapsed())),
+                format!(
+                    "Asking emerge what it would do… {}",
+                    elapsed(view.started.elapsed())
+                ),
                 Style::new().fg(Color::Cyan),
             ));
             if plan.update_world {
@@ -564,7 +701,10 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                 let prebuilt = p.entries.iter().filter(|e| e.prebuilt()).count();
                 let compiles = p.entries.iter().filter(|e| e.compiles()).count();
                 lines.push(Line::from(vec![
-                    Span::styled(format!("{} packages: ", p.entries.len()), Style::new().bold()),
+                    Span::styled(
+                        format!("{} packages: ", p.entries.len()),
+                        Style::new().bold(),
+                    ),
                     Span::styled(format!("{prebuilt} prebuilt"), green()),
                     Span::raw(" · "),
                     Span::styled(
@@ -573,8 +713,12 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                     ),
                 ]));
                 if compiles > 0 {
-                    let names: Vec<String> =
-                        p.entries.iter().filter(|e| e.compiles()).map(|e| e.short_name()).collect();
+                    let names: Vec<String> = p
+                        .entries
+                        .iter()
+                        .filter(|e| e.compiles())
+                        .map(|e| e.short_name())
+                        .collect();
                     lines.push(Line::from(vec![
                         Span::styled("Compiles: ", yellow()),
                         Span::raw(names.join(", ")),
@@ -584,19 +728,25 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                         (_, _) if p.history_note.is_some() => {
                             Line::styled(p.history_note.clone().unwrap_or_default(), dim())
                         }
-                        (true, _) => Line::styled("Compile time: unknown (never compiled here before)", dim()),
+                        (true, _) => Line::styled(
+                            "Compile time: unknown (never compiled here before)",
+                            dim(),
+                        ),
                         (false, 0) => Line::from(vec![
                             Span::styled("Compile time: ", yellow()),
-                            Span::styled(format!("about {}", history::short(total)), yellow().bold()),
+                            Span::styled(
+                                format!("about {}", history::short(total)),
+                                yellow().bold(),
+                            ),
                             Span::styled(" going by the last builds here", dim()),
                         ]),
                         (false, n) => Line::from(vec![
                             Span::styled("Compile time: ", yellow()),
-                            Span::styled(format!("at least {}", history::short(total)), yellow().bold()),
                             Span::styled(
-                                format!(" ({n} never compiled here before)"),
-                                dim(),
+                                format!("at least {}", history::short(total)),
+                                yellow().bold(),
                             ),
+                            Span::styled(format!(" ({n} never compiled here before)"), dim()),
                         ]),
                     };
                     lines.push(line);
@@ -636,7 +786,10 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                     lines.push(Line::from(spans));
                 }
                 lines.push(Line::raw(""));
-            } else if p.ok && plan.remove.is_empty() && (!plan.depclean || plan.update_world || !plan.install.is_empty()) {
+            } else if p.ok
+                && plan.remove.is_empty()
+                && (!plan.depclean || plan.update_world || !plan.install.is_empty())
+            {
                 let text = if plan.update_world {
                     "The system is up to date: nothing to install."
                 } else {
@@ -670,13 +823,20 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
             }
             if plan.depclean {
                 if p.cleanup.is_empty() {
-                    lines.push(Line::styled("Clean up: nothing to remove; every installed package is needed.", dim()));
+                    lines.push(Line::styled(
+                        "Clean up: nothing to remove; every installed package is needed.",
+                        dim(),
+                    ));
                 } else {
                     lines.push(Line::styled(
                         format!(
                             "Clean up: {} {} that nothing needs",
                             p.cleanup.len(),
-                            if p.cleanup.len() == 1 { "package" } else { "packages" }
+                            if p.cleanup.len() == 1 {
+                                "package"
+                            } else {
+                                "packages"
+                            }
                         ),
                         Style::new().bold(),
                     ));
@@ -694,7 +854,11 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
                 }
                 lines.push(Line::raw(""));
             }
-            let note_style = if p.ok { yellow() } else { Style::new().fg(Color::Red) };
+            let note_style = if p.ok {
+                yellow()
+            } else {
+                Style::new().fg(Color::Red)
+            };
             for n in &p.notes {
                 lines.push(Line::styled(n.clone(), note_style));
             }
@@ -715,18 +879,26 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
     } else if ok {
         Line::from(vec![
             Span::styled("Enter", Style::new().fg(Color::Cyan).bold()),
-            Span::raw(": apply now (as root; sudo may ask for your password in the next screen)   "),
+            Span::raw(
+                ": apply now (as root; sudo may ask for your password in the next screen)   ",
+            ),
             Span::styled("Esc", Style::new().fg(Color::Cyan).bold()),
             Span::raw(": back   ↑↓ PgUp PgDn: scroll"),
         ])
     } else if view.preview.is_some() {
         Line::from(vec![
-            Span::styled("emerge cannot do this as it stands (see above).  ", Style::new().fg(Color::Red)),
+            Span::styled(
+                "emerge cannot do this as it stands (see above).  ",
+                Style::new().fg(Color::Red),
+            ),
             Span::styled("Esc", Style::new().fg(Color::Cyan).bold()),
             Span::raw(": back"),
         ])
     } else {
-        Line::from(vec![Span::styled("Esc", Style::new().fg(Color::Cyan).bold()), Span::raw(": back")])
+        Line::from(vec![
+            Span::styled("Esc", Style::new().fg(Color::Cyan).bold()),
+            Span::raw(": back"),
+        ])
     };
 
     f.render_widget(Clear, area);
@@ -735,7 +907,9 @@ fn draw_preview(f: &mut Frame, view: &PreviewView) {
     f.render_widget(outer, area);
     let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((view.scroll, 0)),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((view.scroll, 0)),
         body,
     );
     f.render_widget(Paragraph::new(footer), foot);
@@ -760,7 +934,11 @@ fn draw_running(f: &mut Frame, runner: &mut Runner, history: Option<&History>) {
     .areas(area);
 
     // Progress
-    let progress = runner.progress.lock().map(|p| p.clone()).unwrap_or_default();
+    let progress = runner
+        .progress
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
     let head_block = block(" Applying ".into(), true);
     let head_inner = head_block.inner(head);
     f.render_widget(head_block, head);
@@ -772,9 +950,15 @@ fn draw_running(f: &mut Frame, runner: &mut Runner, history: Option<&History>) {
             1.0,
         ),
         Some((false, took)) => {
-            let why = progress.error.clone().unwrap_or_else(|| "see the output below".into());
+            let why = progress
+                .error
+                .clone()
+                .unwrap_or_else(|| "see the output below".into());
             (
-                Line::styled(format!("✗ Stopped after {}: {why}", elapsed(took)), Style::new().fg(Color::Red).bold()),
+                Line::styled(
+                    format!("✗ Stopped after {}: {why}", elapsed(took)),
+                    Style::new().fg(Color::Red).bold(),
+                ),
                 0.0,
             )
         }
@@ -787,7 +971,9 @@ fn draw_running(f: &mut Frame, runner: &mut Runner, history: Option<&History>) {
                     Span::styled(
                         // A binary takes seconds; a compile with history gets its usual time
                         match (
-                            history.and_then(|h| history::cp_of(package).and_then(|cp| h.estimate(cp))),
+                            history.and_then(|h| {
+                                history::cp_of(package).and_then(|cp| h.estimate(cp))
+                            }),
                             progress.since,
                         ) {
                             (Some(usual), Some(since)) => format!(
@@ -818,7 +1004,10 @@ fn draw_running(f: &mut Frame, runner: &mut Runner, history: Option<&History>) {
     if runner.finished.is_some() {
         if let Some(note) = &progress.config_note {
             f.render_widget(
-                Paragraph::new(Line::styled(format!("{note} Run dispatch-conf to review them."), yellow())),
+                Paragraph::new(Line::styled(
+                    format!("{note} Run dispatch-conf to review them."),
+                    yellow(),
+                )),
                 gauge_area,
             );
         }
@@ -847,11 +1036,15 @@ fn draw_running(f: &mut Frame, runner: &mut Runner, history: Option<&History>) {
         let buf = f.buffer_mut();
         for row in 0..inner.height {
             for col in 0..inner.width {
-                let Some(cell) = screen.cell(row, col) else { continue };
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let mut style = Style::new().fg(vt_colour(cell.fgcolor())).bg(vt_colour(cell.bgcolor()));
+                let mut style = Style::new()
+                    .fg(vt_colour(cell.fgcolor()))
+                    .bg(vt_colour(cell.bgcolor()));
                 if cell.bold() {
                     style = style.bold();
                 }
@@ -866,7 +1059,9 @@ fn draw_running(f: &mut Frame, runner: &mut Runner, history: Option<&History>) {
                 }
                 let text = cell.contents();
                 if let Some(target) = buf.cell_mut((inner.x + col, inner.y + row)) {
-                    target.set_symbol(if text.is_empty() { " " } else { &text }).set_style(style);
+                    target
+                        .set_symbol(if text.is_empty() { " " } else { &text })
+                        .set_style(style);
                 }
             }
         }
@@ -894,7 +1089,11 @@ fn draw_pending(f: &mut Frame, app: &App) {
         .map(|item| {
             let world = "@world".to_owned();
             let (kind, cp, what) = match item {
-                PendingItem::Profile(p) => ("profile ", p, "eselect profile set, then a whole-system update".to_owned()),
+                PendingItem::Profile(p) => (
+                    "profile ",
+                    p,
+                    "eselect profile set, then a whole-system update".to_owned(),
+                ),
                 PendingItem::Setting(var) => {
                     let what = match settings::tokens(&app.make_conf, var) {
                         Some(t) => format!("{var}=\"{}\" in make.conf", t.join(" ")),
@@ -902,8 +1101,16 @@ fn draw_pending(f: &mut Frame, app: &App) {
                     };
                     ("setting ", var, what)
                 }
-                PendingItem::UpdateWorld => ("update  ", &world, "emerge --update --deep --newuse @world".to_owned()),
-                PendingItem::Depclean => ("clean up", &world, "emerge --depclean: remove what nothing needs".to_owned()),
+                PendingItem::UpdateWorld => (
+                    "update  ",
+                    &world,
+                    "emerge --update --deep --newuse @world".to_owned(),
+                ),
+                PendingItem::Depclean => (
+                    "clean up",
+                    &world,
+                    "emerge --depclean: remove what nothing needs".to_owned(),
+                ),
                 PendingItem::Install(cp) => ("install ", cp, String::new()),
                 PendingItem::Remove(cp) => ("remove  ", cp, "if nothing else needs it".to_owned()),
                 PendingItem::Use(cp) => {
@@ -934,14 +1141,21 @@ fn draw_pending(f: &mut Frame, app: &App) {
             ]))
         })
         .collect();
-    let [list_area, help_area] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(block(String::new(), true).inner(area));
+    let [list_area, help_area] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)])
+        .areas(block(String::new(), true).inner(area));
     f.render_widget(Clear, area);
-    f.render_widget(block(format!(" Pending changes ({}) ", items.len()), true), area);
+    f.render_widget(
+        block(format!(" Pending changes ({}) ", items.len()), true),
+        area,
+    );
     if items.is_empty() {
-        f.render_widget(Paragraph::new(Line::styled("Nothing pending.", dim())), list_area);
+        f.render_widget(
+            Paragraph::new(Line::styled("Nothing pending.", dim())),
+            list_area,
+        );
     } else {
-        let mut state = ListState::default().with_selected(Some(app.pending_sel.min(items.len() - 1)));
+        let mut state =
+            ListState::default().with_selected(Some(app.pending_sel.min(items.len() - 1)));
         f.render_stateful_widget(
             List::new(rows).highlight_style(Style::new().reversed()),
             list_area,
@@ -949,7 +1163,10 @@ fn draw_pending(f: &mut Frame, app: &App) {
         );
     }
     f.render_widget(
-        Paragraph::new(Line::styled("x drop · X drop all · u undo · A apply · Esc close", dim())),
+        Paragraph::new(Line::styled(
+            "x drop · X drop all · u undo · A apply · Esc close",
+            dim(),
+        )),
         help_area,
     );
 }
@@ -979,12 +1196,16 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
     f.render_widget(outer, area);
     let Some(globals) = app.globals.clone() else {
         f.render_widget(
-            Paragraph::new(Line::styled("Asking Portage for the profile and make.conf…", Style::new().fg(Color::Cyan))),
+            Paragraph::new(Line::styled(
+                "Asking Portage for the profile and make.conf…",
+                Style::new().fg(Color::Cyan),
+            )),
             inner,
         );
         return;
     };
-    let [left, right] = Layout::horizontal([Constraint::Length(26), Constraint::Min(20)]).areas(inner);
+    let [left, right] =
+        Layout::horizontal([Constraint::Length(26), Constraint::Min(20)]).areas(inner);
 
     // Sections, with how many changes each has
     let sections = app.sections();
@@ -1011,23 +1232,41 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
                 Section::Jobs => "Build jobs".to_owned(),
                 Section::Var(_) => name.clone(),
             };
-            let mark = if changed.contains(&name) { Span::styled("● ", yellow()) } else { Span::raw("  ") };
+            let mark = if changed.contains(&name) {
+                Span::styled("● ", yellow())
+            } else {
+                Span::raw("  ")
+            };
             ListItem::new(Line::from(vec![mark, Span::raw(label)]))
         })
         .collect();
     let in_options = app.settings_view.in_options;
-    let mut state = ListState::default().with_selected(Some(app.settings_view.section.min(sections.len() - 1)));
+    let mut state =
+        ListState::default().with_selected(Some(app.settings_view.section.min(sections.len() - 1)));
     f.render_stateful_widget(
         List::new(rows)
-            .block(Block::new().borders(ratatui::widgets::Borders::RIGHT).border_style(dim()))
-            .highlight_style(if in_options { Style::new().bold() } else { Style::new().reversed() }),
+            .block(
+                Block::new()
+                    .borders(ratatui::widgets::Borders::RIGHT)
+                    .border_style(dim()),
+            )
+            .highlight_style(if in_options {
+                Style::new().bold()
+            } else {
+                Style::new().reversed()
+            }),
         left,
         &mut state,
     );
 
     let section = app.current_section();
-    let [head, list_area] = Layout::vertical([Constraint::Length(4), Constraint::Min(1)]).areas(right);
-    let padded = |r: Rect| Rect { x: r.x + 1, width: r.width.saturating_sub(1), ..r };
+    let [head, list_area] =
+        Layout::vertical([Constraint::Length(4), Constraint::Min(1)]).areas(right);
+    let padded = |r: Rect| Rect {
+        x: r.x + 1,
+        width: r.width.saturating_sub(1),
+        ..r
+    };
     let (title, note) = match section {
         Section::Profile => (
             format!("Profile: {}", globals.current_profile),
@@ -1050,10 +1289,16 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
         Line::from(vec![
             Span::styled("Filter: ", Style::new().fg(Color::Cyan)),
             Span::raw(filter.clone()),
-            Span::styled(if app.settings_view.typing { "█" } else { "" }, Style::new().fg(Color::Cyan)),
+            Span::styled(
+                if app.settings_view.typing { "█" } else { "" },
+                Style::new().fg(Color::Cyan),
+            ),
         ])
     } else {
-        Line::styled("/ filters · Space switches · r goes back to the profile's value", dim())
+        Line::styled(
+            "/ filters · Space switches · r goes back to the profile's value",
+            dim(),
+        )
     };
     f.render_widget(
         Paragraph::new(vec![
@@ -1072,9 +1317,19 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
         let mut lines = vec![
             Line::from(vec![
                 Span::raw("Jobs: "),
-                Span::styled(jobs.map_or("not set".into(), |j| format!("-j{j}")), Style::new().bold()),
                 Span::styled(
-                    if jobs != saved { format!("   (was {})", saved.map_or("not set".into(), |j| format!("-j{j}"))) } else { String::new() },
+                    jobs.map_or("not set".into(), |j| format!("-j{j}")),
+                    Style::new().bold(),
+                ),
+                Span::styled(
+                    if jobs != saved {
+                        format!(
+                            "   (was {})",
+                            saved.map_or("not set".into(), |j| format!("-j{j}"))
+                        )
+                    } else {
+                        String::new()
+                    },
                     yellow(),
                 ),
             ]),
@@ -1096,7 +1351,10 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
                 yellow(),
             ));
         }
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), padded(list_area));
+        f.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: true }),
+            padded(list_area),
+        );
         return;
     }
 
@@ -1116,7 +1374,11 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
                     } else {
                         Span::raw("  ")
                     };
-                    let status = if p.status == "stable" { dim() } else { Style::new().fg(Color::Red) };
+                    let status = if p.status == "stable" {
+                        dim()
+                    } else {
+                        Style::new().fg(Color::Red)
+                    };
                     ListItem::new(Line::from(vec![
                         mark,
                         Span::raw(p.name.clone()),
@@ -1127,7 +1389,12 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
         }
         Section::Var(v) => {
             let var = &globals.variables[v];
-            let name_width = items.iter().map(|&i| var.options[i].name.len()).max().unwrap_or(0).min(28);
+            let name_width = items
+                .iter()
+                .map(|&i| var.options[i].name.len())
+                .max()
+                .unwrap_or(0)
+                .min(28);
             items
                 .iter()
                 .map(|&i| {
@@ -1147,13 +1414,20 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
                         Source::Forced => "forced",
                         Source::Masked => "masked",
                     };
-                    let origin = if on != was { "changed".to_owned() } else { origin.to_owned() };
+                    let origin = if on != was {
+                        "changed".to_owned()
+                    } else {
+                        origin.to_owned()
+                    };
                     let used = 4 + name_width + 2 + 12;
                     let desc: String = opt.desc.chars().take(width.saturating_sub(used)).collect();
                     ListItem::new(Line::from(vec![
                         Span::styled(check, check_style),
                         Span::styled(format!("{:<name_width$}  ", opt.name), Style::new().bold()),
-                        Span::styled(format!("{origin:<10}  "), if on != was { yellow() } else { dim() }),
+                        Span::styled(
+                            format!("{origin:<10}  "),
+                            if on != was { yellow() } else { dim() },
+                        ),
                         Span::styled(desc, dim()),
                     ]))
                 })
@@ -1162,7 +1436,10 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
         Section::Jobs => Vec::new(),
     };
     if rows.is_empty() {
-        f.render_widget(Paragraph::new(Line::styled("Nothing matches the filter", dim())), padded(list_area));
+        f.render_widget(
+            Paragraph::new(Line::styled("Nothing matches the filter", dim())),
+            padded(list_area),
+        );
         return;
     }
     let view = &mut app.settings_view;
@@ -1170,7 +1447,11 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
         view.options.select(Some(0));
     }
     f.render_stateful_widget(
-        List::new(rows).highlight_style(if in_options { Style::new().reversed() } else { Style::new() }),
+        List::new(rows).highlight_style(if in_options {
+            Style::new().reversed()
+        } else {
+            Style::new()
+        }),
         padded(list_area),
         &mut view.options,
     );
@@ -1198,20 +1479,27 @@ fn draw_security(f: &mut Frame, app: &App) {
             let inner = outer.inner(area);
             f.render_widget(outer, area);
             f.render_widget(
-                Paragraph::new(Line::styled(e.clone(), Style::new().fg(Color::Red))).wrap(Wrap { trim: false }),
+                Paragraph::new(Line::styled(e.clone(), Style::new().fg(Color::Red)))
+                    .wrap(Wrap { trim: false }),
                 inner,
             );
             return;
         }
         Some(Ok(list)) => list,
     };
-    let outer = block(format!(" Security advisories ({} affect this system) ", list.len()), true);
+    let outer = block(
+        format!(" Security advisories ({} affect this system) ", list.len()),
+        true,
+    );
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     if list.is_empty() {
         f.render_widget(
             Paragraph::new(vec![
-                Line::styled("✓ No advisory affects this system.", Style::new().fg(Color::Green).bold()),
+                Line::styled(
+                    "✓ No advisory affects this system.",
+                    Style::new().fg(Color::Green).bold(),
+                ),
                 Line::raw(""),
                 Line::styled(
                     "Checked with glsa-check against the advisories in the last sync. \
@@ -1238,7 +1526,11 @@ fn draw_security(f: &mut Frame, app: &App) {
     let mut state = ListState::default().with_selected(Some(app.sec_sel));
     f.render_stateful_widget(
         List::new(items)
-            .block(Block::new().borders(ratatui::widgets::Borders::RIGHT).border_style(dim()))
+            .block(
+                Block::new()
+                    .borders(ratatui::widgets::Borders::RIGHT)
+                    .border_style(dim()),
+            )
             .highlight_style(Style::new().reversed()),
         list_area,
         &mut state,
@@ -1247,7 +1539,10 @@ fn draw_security(f: &mut Frame, app: &App) {
         let mut lines = vec![
             Line::styled(a.title.clone(), Style::new().bold()),
             Line::styled(a.packages.clone(), dim()),
-            Line::styled("f updates the affected packages (glsa-check --fix, as root)", yellow()),
+            Line::styled(
+                "f updates the affected packages (glsa-check --fix, as root)",
+                yellow(),
+            ),
             Line::raw(""),
         ];
         lines.extend(a.details.lines().map(|l| Line::raw(l.to_owned())));
@@ -1289,7 +1584,11 @@ fn draw_news(f: &mut Frame, app: &App) {
     let mut state = ListState::default().with_selected(Some(app.news_sel));
     f.render_stateful_widget(
         List::new(items)
-            .block(Block::new().borders(ratatui::widgets::Borders::RIGHT).border_style(dim()))
+            .block(
+                Block::new()
+                    .borders(ratatui::widgets::Borders::RIGHT)
+                    .border_style(dim()),
+            )
             .highlight_style(Style::new().reversed()),
         list_area,
         &mut state,
@@ -1323,7 +1622,10 @@ fn draw_help(f: &mut Frame) {
     let bold = |t: &str| Line::styled(t.to_owned(), Style::new().bold());
     let lines = vec![
         bold("Search (where you start)"),
-        key("typing", "search names and descriptions (all words must match); ↑↓ move"),
+        key(
+            "typing",
+            "search names and descriptions (all words must match); ↑↓ move",
+        ),
         key("Enter", "open the package's USE flags"),
         key("Esc", "leave the search for the command keys below"),
         key("Ctrl-U  Ctrl-W", "clear the search · delete its last word"),
@@ -1334,11 +1636,23 @@ fn draw_help(f: &mut Frame) {
         key("Enter  Tab", "go to the USE flags"),
         key("+", "queue for installation (i toggles)"),
         key("-", "unqueue; on an installed package, mark it for removal"),
-        key("U", "update the whole system (emerge -uDN @world), with a preview"),
-        key("D", "clean up: remove every package nothing needs (emerge --depclean)"),
+        key(
+            "U",
+            "update the whole system (emerge -uDN @world), with a preview",
+        ),
+        key(
+            "D",
+            "clean up: remove every package nothing needs (emerge --depclean)",
+        ),
         key("N", "read Gentoo's news items (m marks them all read)"),
-        key("G", "system-wide settings: profile, global USE, VIDEO_CARDS, L10N, jobs..."),
-        key("S", "security advisories (GLSA) that affect this system; f fixes them"),
+        key(
+            "G",
+            "system-wide settings: profile, global USE, VIDEO_CARDS, L10N, jobs...",
+        ),
+        key(
+            "S",
+            "security advisories (GLSA) that affect this system; f fixes them",
+        ),
         key("t", "accept (or stop accepting) testing versions"),
         key("b", "set the flags to the nearest binary build"),
         key("I", "show installed packages only"),
@@ -1346,23 +1660,41 @@ fn draw_help(f: &mut Frame) {
         bold("USE flags"),
         key("Space  Enter", "switch the flag for this package"),
         key("d", "drop emberge's setting for the flag"),
-        key("o", "only this one on in its group (l10n_*, python_targets_*, ...)"),
+        key(
+            "o",
+            "only this one on in its group (l10n_*, python_targets_*, ...)",
+        ),
         key("*", "switch the whole group on or off"),
         key("Esc  Tab", "back to the package list"),
         Line::raw(""),
         bold("Everywhere"),
         key("c", "pending changes: x drops one, X drops all"),
         key("u", "undo the last change"),
-        key("A", "apply: preview what emerge will do, then run it in a pane"),
+        key(
+            "A",
+            "apply: preview what emerge will do, then run it in a pane",
+        ),
         key("q  Q", "quit (Q also when changes are not applied)"),
         Line::raw(""),
         bold("Marks"),
-        key("●  +  −", "installed · queued for installation · marked for removal"),
-        key("mouse", "click to select, click a highlighted flag to switch it, wheel scrolls"),
+        key(
+            "●  +  −",
+            "installed · queued for installation · marked for removal",
+        ),
+        key(
+            "mouse",
+            "click to select, click a highlighted flag to switch it, wheel scrolls",
+        ),
         key("⚙", "this flag's setting is why the package compiles"),
-        key("≠ installed", "the installed copy was built with the other setting"),
+        key(
+            "≠ installed",
+            "the installed copy was built with the other setting",
+        ),
         Line::raw(""),
-        Line::styled(format!("emberge writes only {USE_FILE} and {KW_FILE}."), dim()),
+        Line::styled(
+            format!("emberge writes only {USE_FILE} and {KW_FILE}."),
+            dim(),
+        ),
         Line::styled("Press any key to close.", dim()),
     ];
     f.render_widget(Clear, area);

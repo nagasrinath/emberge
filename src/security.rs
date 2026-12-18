@@ -49,7 +49,11 @@ pub fn parse_ids(output: &str) -> Vec<String> {
 pub fn parse_list_line(line: &str) -> Option<(String, String, String)> {
     let (id, rest) = line.trim().split_once(' ')?;
     let rest = rest.trim_start();
-    let rest = rest.strip_prefix('[').and_then(|r| r.split_once(']')).map_or(rest, |(_, r)| r).trim();
+    let rest = rest
+        .strip_prefix('[')
+        .and_then(|r| r.split_once(']'))
+        .map_or(rest, |(_, r)| r)
+        .trim();
     let (title, packages) = match rest.rsplit_once(" ( ") {
         Some((title, pkgs)) => (title, pkgs.trim_end_matches(')').trim()),
         None => (rest, ""),
@@ -67,7 +71,9 @@ pub fn check() -> Result<Vec<Advisory>, String> {
     let list = glsa_check(&[&["--list"], refs.as_slice()].concat())?;
     let mut advisories = Vec::new();
     for line in list.lines() {
-        let Some((id, title, packages)) = parse_list_line(line) else { continue };
+        let Some((id, title, packages)) = parse_list_line(line) else {
+            continue;
+        };
         if !ids.contains(&id) {
             continue;
         }
@@ -86,7 +92,10 @@ pub fn check() -> Result<Vec<Advisory>, String> {
 /// shows them already)
 fn strip_heading(dump: &str) -> String {
     let lines: Vec<&str> = dump.lines().collect();
-    let start = lines.iter().position(|l| l.starts_with("====")).map_or(0, |i| i + 1);
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with("===="))
+        .map_or(0, |i| i + 1);
     lines[start..].join("\n").trim().to_owned()
 }
 
@@ -102,13 +111,17 @@ mod tests {
 
     #[test]
     fn strips_the_dump_heading() {
-        let dump = "GLSA 202301-02: \n    Twisted: Multiple Vulnerabilities\n=====\nSynopsis:  bad\n";
+        let dump =
+            "GLSA 202301-02: \n    Twisted: Multiple Vulnerabilities\n=====\nSynopsis:  bad\n";
         assert_eq!(strip_heading(dump), "Synopsis:  bad");
     }
 
     #[test]
     fn parses_test_output() {
-        assert_eq!(parse_ids("202301-02\n202405-01\n"), vec!["202301-02", "202405-01"]);
+        assert_eq!(
+            parse_ids("202301-02\n202405-01\n"),
+            vec!["202301-02", "202405-01"]
+        );
         assert!(parse_ids("This system is not affected by any of the listed GLSAs").is_empty());
     }
 

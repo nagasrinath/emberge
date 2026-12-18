@@ -47,13 +47,15 @@ pub fn parse(text: &str) -> (BTreeMap<String, String>, String) {
 
 /// The English text of an item, or whichever language there is
 fn item_text(dir: &Path, name: &str) -> Option<String> {
-    fs::read_to_string(dir.join(format!("{name}.en.txt"))).ok().or_else(|| {
-        fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .find(|e| e.file_name().to_string_lossy().ends_with(".txt"))
-            .and_then(|e| fs::read_to_string(e.path()).ok())
-    })
+    fs::read_to_string(dir.join(format!("{name}.en.txt")))
+        .ok()
+        .or_else(|| {
+            fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().ends_with(".txt"))
+                .and_then(|e| fs::read_to_string(e.path()).ok())
+        })
 }
 
 /// Unread items first, then read ones; newest first within each.
@@ -63,19 +65,25 @@ pub fn load(repos: &BTreeMap<String, String>) -> Vec<NewsItem> {
     for (repo, location) in repos {
         let unread = names(&Path::new(STATE_DIR).join(format!("news-{repo}.unread")));
         let read = names(&Path::new(STATE_DIR).join(format!("news-{repo}.read")));
-        for (name, is_unread) in unread
-            .iter()
-            .map(|n| (n, true))
-            .chain(read.iter().filter(|n| !unread.contains(n)).map(|n| (n, false)))
-        {
+        for (name, is_unread) in unread.iter().map(|n| (n, true)).chain(
+            read.iter()
+                .filter(|n| !unread.contains(n))
+                .map(|n| (n, false)),
+        ) {
             let dir = Path::new(location).join("metadata/news").join(name);
-            let Some(text) = item_text(&dir, name) else { continue };
+            let Some(text) = item_text(&dir, name) else {
+                continue;
+            };
             let (headers, body) = parse(&text);
             let get = |k: &str| headers.get(k).cloned().unwrap_or_default();
             items.push(NewsItem {
                 name: name.clone(),
                 repo: repo.clone(),
-                title: if headers.contains_key("Title") { get("Title") } else { name.clone() },
+                title: if headers.contains_key("Title") {
+                    get("Title")
+                } else {
+                    name.clone()
+                },
                 posted: get("Posted"),
                 author: get("Author"),
                 body,
@@ -83,7 +91,11 @@ pub fn load(repos: &BTreeMap<String, String>) -> Vec<NewsItem> {
             });
         }
     }
-    items.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| b.posted.cmp(&a.posted)));
+    items.sort_by(|a, b| {
+        b.unread
+            .cmp(&a.unread)
+            .then_with(|| b.posted.cmp(&a.posted))
+    });
     items
 }
 

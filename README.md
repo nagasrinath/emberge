@@ -26,43 +26,13 @@ compiles, and why. Each flag shows where its value comes from. Before
 anything changes, you see what `emerge` would do, with your staged changes
 applied.
 
-```text
-┌ Packages (6) ───────────────────────┐┌ Package ────────────────────────────────────────────────────────────┐
-│  app-editors/neovim  Vim-fork focuse││app-editors/neovim  0.12.6                                           │
-│  app-editors/neovim-qt  Neovim clien││Vim-fork focused on extensibility and agility                        │
-│  dev-python/neovim-remote  A tool th││https://neovim.io                                                    │
-│  dev-ruby/neovim-ruby-client  Ruby b││License    Apache-2.0 vim                                            │
-│  app-editors/neovide  Neovide: No No││Installed  no                                                        │
-│  dev-python/pynvim  Python client fo││Binary     none on the binhost: compiles                             │
-│                                     │└─────────────────────────────────────────────────────────────────────┘
-│                                     │┌ Versions (i installed, > would be installed) ───────────────────────┐
-│                                     ││   Version            Slot     Repository       Status               │
-│                                     ││   9999               0        gentoo           missing keyword      │
-│                                     ││   0.12.7             0        gentoo           ~amd64 keyword       │
-│                                     ││ > 0.12.6             0        gentoo           ok                   │
-│                                     │└─────────────────────────────────────────────────────────────────────┘
-│                                     │┌ USE flags (4) ──────────────────────────────────────────────────────┐
-│                                     ││[x] nvimpager                 ebuild default                         │
-│                                     ││[ ] test                      off by default                         │
-│                                     │└─────────────────────────────────────────────────────────────────────┘
-└─────────────────────────────────────┘
-```
+<p align="center">
+  <img src="docs/demo.gif" alt="emberge: searching for firefox, switching the hwaccel flag (the binary status turns to compiles), matching the binary build with b, queueing it and previewing the install: 3 packages, all prebuilt" width="100%">
+</p>
 
-Queue a package and press `A` to see the preview:
-
-```text
-┌ Apply: preview ───────────────────────────────────────────────────────────────────────────┐
-│19 packages: 18 prebuilt · 1 compile                                                       │
-│Compiles: app-editors/neovim-0.12.6                                                        │
-│Total: 19 packages (18 new, 1 in new slot, 18 binaries), Size of downloads: 15,212 KiB     │
-│                                                                                           │
-│  prebuilt  new       dev-lang/luajit-2.1.1787165859:2  390 KiB                            │
-│  prebuilt  new       dev-libs/libutf8proc-2.12.0  80 KiB                                  │
-│  prebuilt  new       dev-libs/tree-sitter-0.26.12  140 KiB                                │
-│  compiles  new       app-editors/neovim-0.12.6  USE="nvimpager -test"                     │
-│Enter: apply now (as root; sudo may ask for your password in the next screen)   Esc: back  │
-└───────────────────────────────────────────────────────────────────────────────────────────┘
-```
+The demo: Firefox comes prebuilt. Switching `hwaccel` on means it would
+compile, because no binary build has that flag. `b` sets the flags back to
+match the binary, and the preview confirms that all 3 packages are prebuilt.
 
 ## Features
 
